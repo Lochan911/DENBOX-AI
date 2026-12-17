@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as folder:
     first = inside = 0
     for q, name, page, word in fx['QUESTIONS']:
         hits = k.search(db, q)
-        assert 1 <= len(hits) <= k.SHOWN
+        assert (1 if meaning else 0) <= len(hits) <= k.SHOWN   # words alone may find nothing; the page then says "Nothing found."
         pos = next((i for i, h in enumerate(hits) if h['name'] == name and word.lower() in h['text'].lower() and h['page'] == page), None)
         inside += pos is not None
         first += pos == 0

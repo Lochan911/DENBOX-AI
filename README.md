@@ -35,7 +35,7 @@ Nothing is sent anywhere unless you ask for it: a web search, a page you approve
 
 ## Third-party components
 
-Bundled web libraries are listed with their licenses in `vendor/` and [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md). Models are downloaded by you from their publishers and are subject to their own licenses.
+Bundled web libraries are listed with their licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md). To report a security problem, see [SECURITY.md](SECURITY.md). Models are downloaded by you from their publishers and are subject to their own licenses.
 
 ## License
 
