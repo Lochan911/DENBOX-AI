@@ -27,7 +27,7 @@ package/runtime.command          # builds the bundled Python runtime (once)
 package/build.command 0.16.0     # makes dist/DENBOX AI.app and a disk image
 ```
 
-`./stage.command <suite>` runs window tests against a disposable data folder. `.engineering/tests/regression.py` runs the full regression set. Tests use made-up data only.
+`./check.command` also runs on GitHub Actions for every push and pull request ([.github/workflows/check.yml](.github/workflows/check.yml)). `./stage.command <suite>` runs window tests against a disposable data folder. `.engineering/tests/regression.py` runs the full regression set. Tests use made-up data only.
 
 ## Privacy
 
