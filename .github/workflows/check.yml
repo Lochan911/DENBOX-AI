@@ -37,4 +37,12 @@ jobs:
           DENBOX_PY: ${{ env.pythonLocation }}/bin/python3
         run: |
           export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
-          zsh ./check.command
+          set +e
+          zsh ./check.command 2>&1 | tee "$RUNNER_TEMP/check.log"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # Put the end of the output in a public annotation, so the failure is readable without signing in.
+            msg=$(tail -n 25 "$RUNNER_TEMP/check.log" | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=check.command failed (exit $rc)::$msg"
+          fi
+          exit "$rc"
