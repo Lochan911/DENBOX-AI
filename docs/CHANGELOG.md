@@ -1,5 +1,5 @@
 # Changelog
-## 0.16.0 (development, not signed for distribution, not installed) — 2026-12-16
+## 0.16.0 (developer preview: ad hoc signed, not notarized, pre-release) — 2026-12-16
 - Safer diagnostic reports: Hugging Face and other access tokens, passwords written in settings or addresses, e-mail addresses and personal folder names are removed from the event log and from saved diagnostic reports, including from entries written by earlier versions.
 - Check a model folder: Preferences → Models → "Check a model folder…" reads any model folder (MLX, safetensors, GGUF) without running anything and lists every problem at once (missing shards, tokenizer or picture processor, unknown architecture, damaged files, code it asks for, too little memory), each with what to do. Using a folder that cannot work now shows that report instead of one line. Python files that nothing asks for no longer block an import; they are still never run.
 - Remove data from this Mac: Preferences → Privacy lets you choose chats, downloaded models, logs or earlier restores and moves them to the Trash, where you can get them back. Uninstalling the app (dragging it to the Trash) keeps your data; docs/INSTALL.md explains both.

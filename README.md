@@ -4,7 +4,7 @@ A private AI workspace for Apple Silicon Macs. Chats, documents, code, pictures 
 
 ## Status
 
-Development builds only. The app is **not signed with a Developer ID and not notarized by Apple**, so macOS will warn before opening it. There is no public release yet; see [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md) for what is still missing.
+Developer preview only. The app is **not signed with a Developer ID and not notarized by Apple**, so macOS will warn before opening it. v0.16.0 is published as a GitHub **pre-release** for developers and technical testers; read [docs/RELEASE-0.16.0.md](docs/RELEASE-0.16.0.md) first. There is no stable consumer release yet; see [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md).
 
 ## What it does
 
