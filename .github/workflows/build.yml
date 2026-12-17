@@ -31,7 +31,14 @@ jobs:
         run: |
           V=$(sed -n 's/^## \([0-9][0-9.]*\) .*/\1/p' docs/CHANGELOG.md | head -1)
           echo "VERSION=$V" >> "$GITHUB_ENV"
-          zsh package/build.command "$V"
+          set +e
+          zsh package/build.command "$V" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            msg=$(tail -n 25 "$RUNNER_TEMP/build.log" | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build.command failed (exit $rc)::$msg"
+          fi
+          exit "$rc"
       - name: Inspect the image and start the app from it
         run: |
           export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
