@@ -31,6 +31,7 @@ jobs:
         run: |
           V=$(sed -n 's/^## \([0-9][0-9.]*\) .*/\1/p' docs/CHANGELOG.md | head -1)
           echo "VERSION=$V" >> "$GITHUB_ENV"
+          export HOME="$RUNNER_TEMP/buildhome"; mkdir -p "$HOME"
           set +e
           zsh package/build.command "$V" 2>&1 | tee "$RUNNER_TEMP/build.log"
           rc=${PIPESTATUS[0]}

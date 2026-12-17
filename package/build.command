@@ -65,8 +65,10 @@ done
 # An existing oMLX (optional, for the owner's Qwen4 checkpoint) runs the model workers with its own Python 3.11.
 [[ -x "$H/oMLX.app/Contents/MacOS/omlx-cluster-python" ]] && { "$H/oMLX.app/Contents/MacOS/omlx-cluster-python" -I -m compileall -q -f -s "$T" --invalidation-mode unchecked-hash "$R" >/dev/null || true }
 # Nothing in the app may name this Mac's home folder (it would publish the folder names and break on other Macs).
-LEAK=$(grep -rlF "$HOME" "$A/Contents" 2>/dev/null | head -5 || true)
-[[ -z "$LEAK" ]] || { echo "The app would contain this Mac's home folder path in: $LEAK"; exit 1 }
+# The source folder is checked too: on a CI runner HOME is a fresh folder, because the shared runner home
+# (/Users/runner) is inside upstream wheels that were themselves built on such runners.
+LEAK=$( { grep -rlF "$HOME" "$A/Contents"; grep -rlF "$PWD" "$A/Contents"; } 2>/dev/null | sort -u | head -5 || true)
+[[ -z "$LEAK" ]] || { echo "The app would contain this Mac's home or source folder path in: $LEAK"; exit 1 }
 # File list for Preferences > Diagnostics > Check Application Integrity (helper apps carry their own signatures).
 ( cd "$R" && find . -type f ! -name MANIFEST.sha256 ! -path './browser/*' ! -path './control/*' ! -path './microphone/*' | sed 's#^\./##' | LC_ALL=C sort | while IFS= read -r f; do print -r -- "$(shasum -a 256 "$f" | cut -d' ' -f1)  $f"; done ) >"$R/MANIFEST.sha256"
 # Native code inside the runtime, deepest first, so each signature is made before what contains it.
