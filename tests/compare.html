@@ -1,0 +1,55 @@
+<script>
+const part=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=180000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,600)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const button=(root,re)=>[...root.querySelectorAll('button')].find(b=>re.test(b.textContent))
+const last=()=>rows.at(-1),statsOf=r=>r&&r[8]?JSON.parse(r[8]):{}
+async function ask(text){let before=rows.length;fill(text);go.click();await until(()=>busy,'start '+text,30000);await until(()=>!busy&&rows.length>before&&last()[2]!==null,'answer '+text,600000);return last()[2]}
+async function first(){
+ await until(()=>all.length,'load');setPref('motion','Reduced');await hubRefresh();let chosen=hubState.active.key
+ let a=await ask('What is 17 plus 25? Answer with the number only.')
+ check('Qwen4 answers, and its name is kept with the answer',/42/.test(a)&&/Qwen4/.test(statsOf(last()).model||''),JSON.stringify(statsOf(last())))
+ let id=last()[0]
+ answerWith(id,last()[1],statsOf(last()).model);await until(()=>/Answer again with/.test(modal.querySelector('h2')?.textContent||''),'model list',20000)
+ check('the list offers the other ready model, not the one that answered',!!button(modal,/^gemma/)&&!button(modal,/Qwen4/),modal.textContent.slice(0,300))
+ check('it says the chosen model stays as it is',/stays as it is/.test(modal.textContent))
+ button(modal,/^gemma/).click()
+ await until(()=>busy,'gemma starts',30000);await until(()=>!busy&&last()[2]!==null&&last()[6]===2,'gemma answers',600000)
+ a=last()[2]
+ check('Gemma answers as version 2 of 2, with its name',/42|forty/i.test(a)&&statsOf(last()).model==='gemma'&&last()[5]===2,JSON.stringify([a,statsOf(last())]))
+ check('the version pager names the model',/2 \/ 2 · gemma/.test(thread.querySelector('.versions')?.textContent||''),thread.querySelector('.versions')?.textContent)
+ await hubRefresh();check('the model chosen in Preferences did not change',hubState.active.key===chosen,hubState.active.key)
+ thread.querySelector('.versions [aria-label="Show all versions side by side"],.versions button[title="Show all versions side by side"]').click()
+ await until(()=>modal.classList.contains('sidebyside')&&modal.querySelectorAll('.sidecol').length===2,'side by side',20000)
+ let cols=[...modal.querySelectorAll('.sidecol')].map(c=>c.textContent)
+ check('side by side shows both answers with their models and speeds',/Qwen4.*version 1/.test(cols[0])&&/gemma · version 2/.test(cols[1])&&/per second/.test(cols[0])&&/per second/.test(cols[1]),cols.map(c=>c.slice(0,120)).join(' | '))
+ await snap('side-by-side')
+ button(modal.querySelectorAll('.sidecol')[0],/Use this version/).click()
+ await until(()=>last()[5]===1,'version 1 shown',20000)
+ check('Use this version shows that version in the chat',/42/.test(last()[2])&&/Qwen4/.test(statsOf(last()).model),last()[2])
+ // Failure path: a model that is gone by the time the request is sent.
+ post('ask',{q:last()[1],replace:last()[0],model:'import:gone'});await until(()=>/no longer ready/.test(document.getElementById('notice').textContent),'refused',20000)
+ check('a model that is gone is refused and nothing is asked',!busy&&last()[6]===2,document.getElementById('notice').textContent)
+ await wait(500)
+ check('after the refusal the message box is not turned into an edit of the earlier message',!editing&&!q.value,JSON.stringify([editing,q.value]))
+ // Pages that do something are written as real code and open beside the chat.
+ a=await ask('Make me a snake game I can play')
+ let f=JSON.parse(last()[3]||'[]')
+ check('the game is a new message, not a version of the earlier one',rows.length===2&&last()[6]===1,JSON.stringify(rows.map(r=>[r[0],r[1].slice(0,20),r[5],r[6]])))
+ check('the model that made the page is recorded',/Qwen4/.test(statsOf(last()).model||''),last()[8])
+ check('a playable game becomes an HTML file',f.length===1&&f[0].endsWith('.html'),JSON.stringify([f,a.slice(0,120)]))
+ await until(()=>preview.querySelector('iframe'),'preview',30000)
+ let fr=preview.querySelector('iframe')
+ check('the page opens beside the chat with its scripts allowed and nothing else',fr.getAttribute('sandbox')==='allow-scripts',fr.getAttribute('sandbox'))
+ await wait(1500);await snap('snake')
+ window.__file=f[0]
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+}
+async function second(){
+ await until(()=>all.length,'load');await wait(500)
+ let r=rows.find(x=>/17 plus 25/.test(x[1]))
+ check('after reopening, both versions are kept with their models',r&&r[6]===2&&/Qwen4/.test(statsOf(r).model),JSON.stringify(r&&[r[5],r[6],statsOf(r)]))
+}
+setTimeout(async()=>{try{await (part==='first'?first():second())}catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,160))}post('test',{result:JSON.stringify(log)})},700)
+</script>

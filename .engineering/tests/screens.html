@@ -1,0 +1,33 @@
+<script>
+// Capture tool, not a pass/fail suite: walks the Preferences pages and main views of the staged app
+// in the light and dark themes, on an empty synthetic profile, and saves one picture of each.
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ // the test window is not on screen, so the page counts as hidden and CSS transitions never advance: finish them before each picture
+ const shot=async name=>{await wait(300);document.getAnimations().forEach(a=>{try{a.finish()}catch(e){}});await wait(80);post('snapshot',{file:'shot-'+name});await wait(450)}
+ const problems=[]
+ window.addEventListener('error',e=>problems.push(String(e.message)))
+ window.addEventListener('unhandledrejection',e=>problems.push('rejected: '+String(e.reason&&e.reason.message||e.reason)))
+ try{
+  for(let i=0;i<60&&!all.length;i++)await wait(50)
+  let n=0
+  for(const theme of ['Dark','Light']){
+   setPref('theme',theme);const t=theme.toLowerCase()
+   if(modal.open)modal.close()
+   await shot(t+'-chat-empty');n++
+   for(const page of ['General','Memory','Prompts','Schedule','Voice','Skills','Tools','Plugins','Computer use','Setup','Diagnostics','Privacy','Model','Performance','Shortcuts','About']){
+    try{settings(page);await wait(page==='Model'||page==='Diagnostics'||page==='Setup'?900:250)
+     if(!modal.open||!pane.innerText.trim())problems.push(theme+' '+page+': empty page')
+     await shot(t+'-preferences-'+page.toLowerCase().replace(' ','-'));n++
+    }catch(e){problems.push(theme+' '+page+': '+e.message)}
+   }
+   modal.close()
+   for(const [name,open] of [['commands',()=>palette()],['files',()=>library()],['archive',()=>show('archive')],['trash',()=>show('trash')]]){
+    try{open();await shot(t+'-'+name);n++;if(modal.open)modal.close();closeMenu()}catch(e){problems.push(theme+' '+name+': '+e.message)}
+   }
+   show&&show('chats')
+  }
+  post('test',{result:'PASS screens '+n+' captured; problems: '+(problems.length?problems.join(' | '):'none')})
+ }catch(e){post('test',{result:'FAIL '+e.message+' '+problems.join(' | ')})}
+})()
+</script>

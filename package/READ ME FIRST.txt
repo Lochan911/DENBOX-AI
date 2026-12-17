@@ -1,0 +1,44 @@
+DENBOX AI VERSION for Apple silicon Macs (M1 or later, macOS 14 or later)
+
+INSTALL
+Drag DENBOX AI to Applications, then open it from Applications. Nothing else needs to be installed:
+the app carries its own runtime.
+
+FIRST LAUNCH
+DENBOX AI asks how you want to use AI:
+  - Recommended local AI: downloads one model picked for your Mac (about 1 to 5 GB) from Hugging Face.
+    After that, answers are made on this Mac and work without an internet connection.
+  - Browse AI models: search Hugging Face and pick another model. DENBOX AI shows the download size,
+    the estimated memory, the license, and whether it can run here before anything is downloaded.
+  - Cloud AI: no download. Uses Hugging Face Inference Providers with your own Hugging Face token.
+    Your messages are then sent to the provider you choose, and charges may apply to your Hugging Face
+    account. This is off until you turn it on.
+Downloads are checked against the publisher's checksums and tested with a short answer before use.
+Models that would need to run program code from the internet are not offered.
+
+SIGNING
+This build is not signed with an Apple Developer ID and not notarized. On another Mac, macOS will
+refuse to open it the first time. To open it anyway, go to System Settings, Privacy & Security, and
+choose Open Anyway. Only do that if you trust where this disk image came from. Do not turn
+Gatekeeper off.
+
+YOUR DATA
+Chats, files, settings and downloaded models are kept in ~/Library/Application Support/DENBOX AI.
+Removing the app does not remove them. Models can be deleted in Preferences, Models.
+
+OPTIONAL PERMISSIONS
+Computer use and live voice use small helper apps inside DENBOX AI. macOS asks for your permission
+(Accessibility, Screen Recording, Microphone) only when you turn those features on.
+After updating from an earlier version, macOS asks again for Accessibility and Screen Recording,
+because the app-control helper is new. If a switch is on but nothing happens, remove the old entry
+with the minus button and allow it again.
+
+STOPPING THE AGENT
+Press Stop in the chat, or Control-Option-Command-period from any app.
+
+NOT IN THIS BUILD
+Reading videos and recordings, voice chat, and making pictures and videos need engines that are not
+included. The app says so where they are missing.
+
+PROBLEMS
+Preferences, Diagnostics checks the app and can write a report that stays on this Mac.

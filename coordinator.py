@@ -1,0 +1,103 @@
+import sys,os,json,subprocess,signal,fcntl,runpy,pathlib
+def late(*_):
+ # Too long without a sign of life. Say so, and take every helper along: a speech or model process must not go on unseen.
+ print(json.dumps(dict(answer='This took too long and was ended. Try again, or choose fewer pictures and less sound in Preferences, Performance.')),flush=True)
+ try:__import__('shutil').rmtree('watching',ignore_errors=True)
+ finally:
+  if os.getpgrp()==os.getpid():os.killpg(0,signal.SIGKILL)
+  subprocess.run(['/usr/bin/pkill','-KILL','-P',str(os.getpid())]);os._exit(1)
+signal.signal(signal.SIGALRM,late);signal.alarm(720)
+lock=open("gpu.lock","w")
+print(json.dumps(dict(status='Waiting for available memory')),flush=True)
+fcntl.flock(lock,fcntl.LOCK_EX)
+request=input()
+i,question,past=json.loads(request)
+import re
+attached=json.loads(os.environ.get('HARBOR_ATTACH') or '[]')
+if attached:
+ # Files sent with this message are read here, on this Mac, only now that the owner pressed Send.
+ reader=runpy.run_path('attachments.py')
+ # Pictures go to the model only if the chosen model itself takes pictures; otherwise their text is read out (and labelled so).
+ try:chosen=json.loads(os.environ['HARBOR_MODEL']) if os.environ.get('HARBOR_MODEL') else json.load(open('active-model.json'))
+ except (OSError,ValueError):chosen={'runtime':'omlx'}
+ if chosen.get('runtime')=='omlx':
+  try:vision='vision_config' in json.load(open(pathlib.Path(json.load(open('q4.json'))['id'].split('/')[-1])/'config.json'))
+  except (OSError,ValueError,KeyError):vision=False
+ else:vision=chosen.get('kind')=='vision' and chosen.get('runtime')=='bundled'
+ more={};viewer=reader['viewer']();viewer['clear']()   # pictures of an earlier video that was stopped half way
+ import atexit;atexit.register(viewer['clear'])
+ def tell(s):signal.alarm(720);print(json.dumps(dict(status=s)),flush=True)   # a long recording may take its time as long as it moves on
+ block,images,notes=reader['read_all'](attached,tell,vision,os.environ.get('HARBOR_VIDEO','Balanced'),more)
+ print(json.dumps(dict(extract=block,turn=i)),flush=True)
+ question=question or 'I attached these files without writing a message. Say briefly what each one contains, then ask what I would like to do with them.'
+ os.environ['HARBOR_IMAGES']=json.dumps(images)
+ # The file text is passed apart from the owner's words, so nothing written inside a file can choose what the app does.
+ request=json.dumps([i,question,past,block,more.get('parts',[])])
+found=None
+if os.environ.get('HARBOR_KNOWLEDGE')=='1':
+ # Knowledge: passages from the owner's own documents are found here, on this Mac, and given to the model as data.
+ # The answer must cite them; what it cites is checked below before the owner sees it.
+ try:chosen_model=json.loads(os.environ['HARBOR_MODEL']) if os.environ.get('HARBOR_MODEL') else json.load(open('active-model.json'))
+ except (OSError,ValueError):chosen_model={}
+ if chosen_model.get('runtime')=='cloud':
+  print(json.dumps(dict(answer='Knowledge answers stay on this Mac, so they are not sent to a cloud model. Choose a model on this Mac in Preferences, Models.')),flush=True);sys.exit(0)
+ print(json.dumps(dict(status='Searching your documents')),flush=True)
+ know=runpy.run_path('knowledge.py');kdb=know['connect']()
+ only=json.loads(os.environ.get('HARBOR_KNOWLEDGE_DOCS') or 'null')
+ found=know['search'](kdb,question,docs=only);kdb.close()
+ if not found and only:
+  print(json.dumps(dict(answer='This assistant\'s documents are no longer in Knowledge, so there is nothing to answer from. Choose its documents again in Preferences, Assistants.')),flush=True);sys.exit(0)
+ if not found:
+  print(json.dumps(dict(answer='Knowledge has no documents yet, so there is nothing to answer from. Add files in Preferences, Knowledge, or switch Knowledge off below the message box.')),flush=True);sys.exit(0)
+ sent=json.loads(request);sent+=['',[]][len(sent)-3:]
+ sent[3]=(sent[3]+'\n\n' if sent[3] else '')+know['block'](found)
+ request=json.dumps(sent);os.environ['HARBOR_KNOWLEDGE_RULE']=know['RULE']
+ print(json.dumps(dict(extract=sent[3],turn=i)),flush=True)
+covered='\n\n'+'\n'.join('*What was looked at in %s*'%c.replace('*','') for c in more['cover']) if attached and more.get('cover') else ''
+expr=None if attached or found else re.fullmatch(r'(?:calculate|evaluate|run python|compute)[: ]+([0-9+*%/.() -]{1,250})',question.strip(),re.I)
+if expr:
+ try:answer=str(runpy.run_path('calc.py')['calc'](expr.group(1)))
+ except Exception:answer='Unsupported or invalid arithmetic expression.'
+ print(json.dumps(dict(answer=answer)),flush=True);sys.exit(0)
+online=None if attached or found else runpy.run_path('research.py')['search'](question)
+if online is not None:
+ print(json.dumps(dict(answer=online)),flush=True)
+ sys.exit(0)
+resources=runpy.run_path('resources.py')
+if os.environ.get('HARBOR_CASE'):
+ legal=runpy.run_path('legalflow.py')['run'](i,request,question,past,os.environ['HARBOR_CASE'],resources)
+ if legal is not None:
+  print(json.dumps(legal),flush=True);sys.exit(0)
+ signal.alarm(720)
+try:resources['admit']('Qwen4',25)
+except RuntimeError as e:
+ print(json.dumps(dict(answer=str(e))),flush=True);sys.exit(0)
+plan=None
+with subprocess.Popen(['./q4run','worker4.py'],stdin=-1,stdout=-1,text=True) as p:
+ p.stdin.write(request+'\n');p.stdin.close()
+ for line in p.stdout:
+  try:v=json.loads(line)
+  except ValueError:continue
+  signal.alarm(720)
+  if 'plan' in v:plan=v['plan']
+  elif (covered or found) and 'answer' in v and not str(v['answer']).startswith('Could not finish'):print(json.dumps(dict(v,answer=(know['finished'](str(v['answer']),found) if found else v['answer'])+covered)),flush=True)
+  else:print(line.strip(),flush=True)
+if plan and p.returncode==0:
+ try:
+  tools,data=plan
+  runpy.run_path("registry.py")["check"](tools,data)
+  resources['sample']('after reasoning')
+  if 'png' in tools:resources['admit']('image',13)
+  # The page shows its "being made" card only from here, when a picture or video is really being rendered.
+  if 'png' in tools or 'mp4' in tools:
+   video='mp4' in tools
+   said=('Working on your video' if data.get('_video') else 'Animating your picture · LTX 2.3' if data.get('_still') else 'Making your video · FLUX.2 Klein, then LTX 2.3') if video else 'Editing your picture · FLUX.2 Klein' if data.get('edit') else 'Making your picture · FLUX.2 Klein'
+   print(json.dumps(dict(status=said,making='video' if video else 'picture')),flush=True)
+  files=runpy.run_path('render.py')['render'](i,tools,data)
+  resources['sample']('after rendering')
+  answer=data['title']+'\n\n'+'\n\n'.join(data['paragraphs'])
+  if found:answer=know['finished'](answer,found)
+  if 'mp4' in tools and not data.get('_video'):answer+='\n\nVideo format: LTX 2.3 · 49 frames at 24 fps.'
+  if 'music' in tools:answer+='\n\nAudio format: synthesized instrumental melody.'
+  print(json.dumps(dict(answer=answer,files=files)),flush=True)
+ except Exception as e:print(json.dumps(dict(answer='Render failed: '+type(e).__name__+'. Check the requested formats.')))

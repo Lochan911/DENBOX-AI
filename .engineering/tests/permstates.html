@@ -1,0 +1,32 @@
+<script>
+// Permission states shown by the Setup and Computer use pages, with SIMULATED states only: the microphone state is a
+// stored setting of the synthetic profile and the control helper is replaced by a stand-in. macOS is never asked,
+// System Settings is never opened, and no real permission is read or changed.
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms)),out={mode:REQUEST_HERE,steps:[]}
+ const until=async(f,what,ms=15000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(50)}}
+ const pills=()=>Object.fromEntries([...pane.querySelectorAll('.perm')].map(c=>[c.querySelector('b').textContent,c.querySelector('.pill').textContent]))
+ const card=n=>[...pane.querySelectorAll('.perm')].find(c=>c.querySelector('b').textContent===n)
+ const B=(root,t)=>[...root.querySelectorAll('button')].find(b=>b.textContent.includes(t))
+ try{
+  for(let i=0;i<200&&!all.length;i++)await wait(25)
+  settings('Setup');await until(()=>pane.querySelectorAll('.perm').length===8,'permission list')
+  out.setup=pills();out.micText=card('Microphone').textContent
+  out.settingsButtons=[...pane.querySelectorAll('.perm')].filter(c=>B(c,'Open System Settings')).map(c=>c.querySelector('b').textContent)
+  out.unnamed=[...pane.querySelectorAll('.perm button')].filter(b=>!b.textContent.trim()&&!b.getAttribute('aria-label')&&!b.title).length
+  if(out.mode==='not asked'){
+   for(let i=0;i<3;i++){B(card('Accessibility'),'Check now').click();let before=JSON.stringify(pills());await until(()=>JSON.stringify(pills())!==before||!pane.querySelector('.perms~.toolerror').hidden,'check now '+i);out.steps.push(pills())}
+   B(card('Screen Recording'),'Check now').click();await until(()=>!pane.querySelector('.perms~.toolerror').hidden,'helper failure shown')
+   out.helperError=pane.querySelector('.perms~.toolerror').textContent;out.afterError=pills()
+   try{await healthAsk('privacy',{page:'Privacy_Camera'});out.unknownPage='accepted'}catch(e){out.unknownPage=e.message}
+   post('snapshot',{file:'shot-perm-setup'});await wait(500)
+   settings('Computer use');const cu=()=>[...pane.querySelectorAll('.toolbox .linkcard')].map(c=>({t:c.querySelector('b').textContent,ask:!!B(c,'Ask macOS'),open:!!B(c,'Open System Settings')}))
+   await until(()=>cu().length===2,'computer use status');out.cu1=cu();out.cu1text=pane.querySelector('.toolbox').textContent
+   B(pane.querySelector('.toolbox .linkcard'),'Ask macOS').click();await until(()=>cu().length===2&&cu()[0].t.includes(': allowed'),'after asking');out.cu2=cu();out.cu2text=pane.querySelector('.toolbox').textContent
+   B(pane.querySelector('.toolbox'),'Check again').click();await until(()=>!pane.querySelector('.toolerror').hidden,'second helper failure');out.cuError=pane.querySelector('.toolerror').textContent;out.cuAfterError=cu()
+   post('snapshot',{file:'shot-perm-computer'});await wait(500)
+  }
+ }catch(e){out.error=e.message}
+ post('error',{text:'RESULT '+JSON.stringify(out)});await wait(200);post('test',{result:'done'})
+})()
+</script>

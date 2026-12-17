@@ -1,0 +1,26 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+async function run(){
+ await until(()=>all.length!==undefined,'load');post('donate',{});await until(()=>modal.open&&modal.querySelector('.qr'),'support page')
+ check('Bitcoin is the default',modal.querySelector('.wallet .on')?.textContent.startsWith('BTC'),modal.querySelector('.wallet .on')?.textContent)
+ check('nine crypto options',modal.querySelectorAll('.wallet button').length===9)
+ check('QR check is shown',modal.querySelector('.verified')?.textContent.includes('reads back'))
+ check('irreversibility warning',modal.textContent.includes('cannot be reversed'))
+ await snap('support-crypto')
+ document.getElementById('copyAddress').click();await until(()=>document.getElementById('copyAddress')?.textContent.includes('Copied'),'copied')
+ check('copy confirmed after reading the clipboard back',true)
+ modal.querySelectorAll('.wallet button')[3].click();await until(()=>modal.querySelector('.wallet .on')?.textContent.startsWith('ETH'),'switch')
+ check('switching wallet shows its verified code',modal.querySelector('.verified')&&modal.querySelector('.address').textContent.startsWith('0x'))
+ modal.querySelector('[data-tab=stripe]').click();await wait(200)
+ check('card is off until the owner sets it up',modal.textContent.includes('Not available yet')&&![...modal.querySelectorAll('button')].some(b=>b.textContent.includes('Continue')))
+ await snap('support-card')
+ modal.querySelector('[data-tab=paypal]').click();await wait(200)
+ check('PayPal is off until the owner sets it up',modal.textContent.includes('Not available yet'))
+ check('no success or pressure wording',!/payment (successful|complete)|only today|don.t miss/i.test(modal.textContent))
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+}
+setTimeout(async()=>{try{await run()}catch(e){check('RUN',false,e.message)}post('test',{result:JSON.stringify(log)})},700)
+</script>

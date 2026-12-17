@@ -1,0 +1,253 @@
+// Preferences → Models and the first-run "Get started" screen. Every button asks the app to do the real thing.
+const hubAsk=(op,args={})=>new Promise((ok,no)=>{let id=dev.next++;dev.waiting.set(id,[ok,no]);post('models',{op,id,...args})})
+let hubState=null,hubProgress={},doctorReport=null
+// The compatibility doctor's report (doctor.py): what it found in a model folder, in words, with what to do about each problem.
+const DOCTOR_VERDICT={blocked:['circle-x','Cannot be used yet'],attention:['triangle-alert','Can be used, with warnings'],passed:['circle-check','Passed the file checks']}
+const DOCTOR_CAP={declared:'described by the model, not yet tested',unsupported:'not usable',supported:'tested'}
+function drawDoctor(parent,r,act){
+ let box=el(parent,'section','','doctor '+r.verdict);box.id='doctor';box.setAttribute('aria-labelledby','doctorhead')
+ let h=el(box,'h3','Compatibility report · '+r.folder);h.id='doctorhead';h.tabIndex=-1
+ let [ic,words]=DOCTOR_VERDICT[r.verdict]||['circle-help',r.verdict],v=el(box,'p','','doctorverdict');icon(v,ic);el(v,'b',words)
+ let f=r.facts,bits=[f.format||'format unknown',f.architecture||'architecture unknown',f.kind,f.quantization?.bits?f.quantization.bits+'-bit':null,f.weights_bytes?gb(f.weights_bytes)+' of weights':null,f.memory_estimate_gb?'about '+f.memory_estimate_gb+' GB memory (estimate)':null,f.license?'license '+f.license:'license not stated'].filter(Boolean)
+ el(box,'p',bits.join(' · '),'muted')
+ let caps=el(box,'ul','','doctorcaps');for(let [k,c] of Object.entries(r.capabilities||{}))el(caps,'li',(k==='text'?'Text':k==='pictures'?'Pictures':k)+': '+(DOCTOR_CAP[c.status]||c.status)+'. '+c.why)
+ let list=el(box,'ul','','doctorfind');if(!r.findings.length)el(list,'li','No problems found.')
+ for(let x of r.findings){let li=el(list,'li','','doctor-'+x.level);el(li,'b',(x.level==='blocker'?'Problem: ':x.level==='warning'?'Warning: ':'Note: ')+x.text);el(li,'small',' '+x.code);el(li,'p','What to do: '+x.action,'muted')}
+ el(box,'p','Checked '+String(r.checked).replace('T',' ').slice(0,16)+' for the '+(r.scope||'built-in runtime')+', by reading the files only. No code from the folder was run and nothing was sent anywhere.','muted')
+ let b=el(box,'div','','row');btn(b,'save','Save report…',()=>act('doctorSave',{}));btn(b,'x','Close report',()=>{doctorReport=null;box.remove()})
+ icons()
+}
+function doctorShown(){let h=$('doctorhead');if(!h)return;h.scrollIntoView({block:'start'});h.focus();announceText('Compatibility report: '+(DOCTOR_VERDICT[doctorReport?.verdict]||['',''])[1]+'. '+doctorReport.findings.filter(x=>x.level==='blocker').length+' problem(s).')}
+const gb=n=>n==null?'unknown':(n/2**30).toFixed(n<2**30?2:1)+' GB'
+const modelName=a=>!a?'No model chosen':(a.repo||a.model||'').split('/').pop()
+function modelLabel(){let a=hubState?.active;return !a?'No AI model chosen · Preferences, Models':modelName(a)+(a.runtime==='cloud'?' · Cloud (Hugging Face)':' · On this Mac')}
+function hubRefresh(){return hubAsk('list').then(v=>{hubState=v;statusText.parentElement.classList.toggle('nomodel',!v.active);if(!busy)statusText.textContent=(caseOf(current)?'Case workspace · ':'')+modelLabel();return v})}
+const STATE_TEXT={BUSY:'Another download is running',DOWNLOADING:'Downloading',VERIFYING:'Checking files',INSTALLED:'Downloaded',LOADING:'Loading','SMOKE TEST':'Test answer',READY:'Ready',FAILED:'Failed',PAUSED:'Paused',CANCELED:'Canceled'}
+function updateTransferBar(bar,v){
+ if(!bar)return
+ bar.hidden=false
+ if(v.total>0&&Number.isFinite(v.done)){
+  bar.max=v.total
+  bar.value=Math.min(v.total,Math.max(0,v.done))
+ }else bar.removeAttribute('value')
+ bar.setAttribute('aria-valuetext',progressText(v))
+}
+function hubReceive(v){hubProgress[v.key]=v;let row=document.querySelector(`[data-model="${CSS.escape(v.key)}"]`);if(row){let s=row.querySelector('.mstate');if(s)s.textContent=progressText(v);updateTransferBar(row.querySelector('progress'),v)}
+ if(['READY','FAILED','PAUSED','CANCELED'].includes(v.state)){hubRefresh().then(()=>{if(pane?.dataset.page==='Model')PAGES.Model()})}}
+function progressText(v){let t=STATE_TEXT[v.state]||v.state;if(v.state==='DOWNLOADING'&&v.total)t+=` ${gb(v.done)} of ${gb(v.total)} (${Math.floor(100*v.done/v.total)}%)`+(v.speed?` · ${(v.speed/2**20).toFixed(1)} MB/s`:'')+(v.eta?` · about ${Math.ceil(v.eta/60)} min left`:'');if(v.note)t+=' · '+v.note;if(v.message&&v.state!=='DOWNLOADING')t+=' · '+v.message;if(v.check?.ok&&v.state==='READY')t+=` · test answer passed, ${v.check.peak_gb} GB memory used`;return t}
+function hubError(box,e){let p=el(box,'p',e.message,'toolerror');p.setAttribute('role','alert');return p}
+PAGES['Model']=async()=>{
+ pane.dataset.page='Model';pane.replaceChildren();el(pane,'p','The AI model that answers your messages. Local models run on this Mac and work offline once downloaded. Cloud models send your messages to an online provider and only run when you choose one.','muted')
+ if(doctorReport)drawDoctor(pane,doctorReport,(op,args)=>act(op,args))   // at the top, where the page opens after a check
+ let v;try{v=await hubRefresh()}catch(e){return hubError(pane,e)}
+ if(pane.dataset.page!=='Model')return
+ let cur=el(pane,'section','','linkcard');el(cur,'label','Answering now');el(cur,'b',modelName(v.active));el(cur,'small',v.active?(v.active.runtime==='cloud'?'Cloud · Hugging Face Inference Providers · your messages leave this Mac':'On this Mac'+(v.active.commit?' · revision '+v.active.commit.slice(0,12):'')):'Choose or download a model below.')
+ el(pane,'h3','On this Mac');let list=el(pane,'div','','checks')
+ if(!v.installed.length)el(list,'p','No models yet.','muted')
+ for(let m of v.installed){let r=el(list,'div','','check model');r.dataset.model=m.key;icon(r,m.state==='READY'?'circle-check':m.state==='FAILED'?'circle-x':'loader');let t=el(r,'div');el(t,'b',modelName(m));el(t,'span',' · '+gb(m.size)+' · '+(m.kind==='vision'?'text and pictures':'text')+(m.runtime==='omlx'?' · runs with your oMLX':''));el(t,'small',progressText(hubProgress[m.key]||{state:m.state,message:m.error,check:m.check}),'mstate')
+  let b=el(t,'div','','row');if(m.state==='READY'&&v.active?.key!==m.key)btn(b,'check','Use this model',()=>act('use',{key:m.key}));if(v.active?.key===m.key)el(b,'span','In use','pill granted')
+  if(m.state!=='READY'&&m.runtime==='bundled')btn(b,'refresh-cw','Check again',()=>act('check',{key:m.key}))
+  if(m.imported)btn(b,'x','Remove from list',()=>act('remove',{key:m.key}));else if(!m.key.startsWith('local:'))btn(b,'trash-2','Delete',()=>confirmBox('Delete '+modelName(m)+'?',gb(m.size)+' of model files are deleted from this Mac. Your chats are not affected. You can download it again later.','Delete',()=>act('remove',{key:m.key})))}
+ for(let m of v.paused){let r=el(list,'div','','check model warn');r.dataset.model=m.key;icon(r,m.state==='FAILED'?'triangle-alert':'pause');let t=el(r,'div');el(t,'b',modelName(m)||m.key.split('@')[0].split('__').pop());el(t,'small',(m.state==='FAILED'?'Failed: '+(m.error||''):'Paused')+(m.size==null?'':' · '+gb(m.size)),'mstate');let b=el(t,'div','','row');if(m.repo&&m.commit)btn(b,'play','Resume',()=>act('resume',{key:m.key}));btn(b,'x','Discard',()=>confirmBox('Discard this download?',m.size==null?'This download is removed from the list. You can download the model again later.':'The partly downloaded files ('+gb(m.size)+' model) are deleted. You can download it again later.','Discard',()=>act('discard',{key:m.key})))}
+ for(let d of v.downloads){
+  const r=el(list,'div','','check model');r.dataset.model=d.key;icon(r,'download')
+  const t=el(r,'div'),name=d.key.split('@')[0].split('__').pop(),previous=hubProgress[d.key]
+  const state=previous?.state==='VERIFYING'?previous:d
+  el(t,'b',name);el(t,'small',progressText(state),'mstate')
+  const bar=el(t,'progress');bar.setAttribute('aria-label','Download progress for '+name)
+  updateTransferBar(bar,state)
+  const b=el(t,'div','','row')
+  btn(b,'pause','Pause',()=>act('pause',{key:d.key}))
+  btn(b,'x','Cancel',()=>act('cancel',{key:d.key}))
+ }
+ let err=el(pane,'p','','toolerror');err.hidden=true;err.setAttribute('role','alert')
+ const act=async(op,args)=>{err.hidden=true;try{let v=await hubAsk(op,args);if(v?.doctor)doctorReport=v.doctor;await PAGES.Model();if(v?.notice)message(v.notice);if(v?.doctor)doctorShown();hubRefresh()}catch(e){err.textContent=e.message;err.hidden=false}}
+ el(pane,'h3','Recommended for this Mac');let rec=el(pane,'div','','checks');el(rec,'p',`This Mac has ${v.memory} GB of memory and ${v.free} GB free disk space. Checking models…`,'muted')
+ hubAsk('recommend').then(r=>{if(!pane.contains(rec))return;rec.replaceChildren();for(let m of r.recommended){let row=el(rec,'div','','check '+(m.status==='supported'?'ok':'warn'));icon(row,m.status==='supported'?'sparkles':'triangle-alert');let t=el(row,'div');el(t,'b',m.repo.split('/').pop());el(t,'span',` · ${m.tier}`+(m.size?` · download ${gb(m.size)} · needs about ${m.need} GB memory (estimate)`:''));el(t,'small',m.note+(m.status==='unknown'?' Could not be checked: '+m.reasons.join(' '):m.reasons?.length?' Not suitable for this Mac: '+m.reasons.join(' '):''));let b=el(t,'div','','row');if(m.status==='supported'&&!v.installed.some(i=>i.repo===m.repo))btn(b,'download','Download and set up',()=>startDownload(m.repo,m.commit,m.size,err));btn(b,'info','Details',()=>showModel(m.repo))}icons()}).catch(e=>{rec.replaceChildren();hubError(rec,e)})
+ el(pane,'h3','Browse Hugging Face');let bar=el(pane,'div','','row searchrow'),input=el(bar,'input');input.placeholder='Search MLX models, e.g. qwen, llama, gemma';input.setAttribute('aria-label','Search models')
+ let kind=el(bar,'select');for(let [v1,l] of [['','All'],['text-generation','Text'],['image-text-to-text','Text and pictures']])el(kind,'option',l).value=v1
+ let sort=el(bar,'select');for(let [v1,l] of [['downloads','Most downloaded'],['likes','Most liked'],['lastModified','Recently updated']])el(sort,'option',l).value=v1
+ input.maxLength=80;kind.setAttribute('aria-label','Model task');sort.setAttribute('aria-label','Sort models')
+ const filters=el(pane,'details');el(filters,'summary','Filter loaded models')
+ const grid=el(filters,'div','','catalogFilters')
+ const makeFilter=(label,options)=>{
+  const wrap=el(grid,'label',label),select=el(wrap,'select')
+  select.setAttribute('aria-label',label)
+  for(const [value,title] of options)el(select,'option',title).value=value
+  select.onchange=()=>applyFilters()
+  return select
+ }
+ const license=makeFilter('Model license',[['','All licenses']])
+ const source=makeFilter('Publisher',[['','All publishers']])
+ const format=makeFilter('Weight format',[['','All formats']])
+ const access=makeFilter('Model access',[['','All access levels'],['public','Public'],['gated','Approval required'],['unknown','Unknown']])
+ const memory=makeFilter('Weight memory',[['','All sizes'],['within','Estimate within budget'],['over','Estimate over budget'],['unknown','Size not known']])
+ const budget=v.memory*0.8*2**30
+ el(filters,'p','Weight budget is '+gb(budget)+' (80% of memory). Sizes here are estimates from published parameter counts; context and runtime need extra memory. Open a model to check its files and compatibility.','muted')
+ btn(filters,'rotate-ccw','Reset model filters',()=>{
+  for(const f of [license,source,format,access,memory])f.value=''
+  applyFilters()
+ })
+ const values=m=>[m.license||'Unknown',m.repo.split('/')[0],m.format||'Unknown',m.gated===false?'public':m.gated?'gated':'unknown',m.weightBytes!=null?(m.weightBytes<=budget?'within':'over'):m.weightCeiling!=null&&m.weightCeiling<=budget?'within':'unknown']
+ const loaded=[]
+ el(pane,'p','Downloads and likes show popularity, not quality or safety.','muted')
+ const count=el(pane,'small');count.setAttribute('role','status')
+ function applyFilters(){
+  const filters=[license,source,format,access,memory]
+  let shown=0
+  for(const [row,fields] of loaded){
+   row.hidden=filters.some((f,i)=>f.value&&f.value!==fields[i])
+   if(!row.hidden)shown++
+  }
+  count.textContent=!loaded.length?'':shown?shown+' of '+loaded.length+' models shown':'No matches in loaded models. Reset filters or load more.'
+ }
+ const results=el(pane,'div','','checks'),controls=el(pane,'div','','row'),seen=new Set()
+ results.setAttribute('aria-label','Model results');results.setAttribute('role','region')
+ let seq=0,timer
+ const find=async(page=0)=>{
+  clearTimeout(timer)
+  if(!results.isConnected||!modal.open)return
+  const mine=++seq
+  if(!page){
+   results.replaceChildren();seen.clear();loaded.length=0;count.textContent=''
+   for(const f of [license,source,format])f.options.length=1
+  }
+  controls.replaceChildren()
+  el(controls,'p','Searching…','muted').setAttribute('role','status')
+  results.setAttribute('aria-busy','true')
+  const retry=e=>{
+   hubError(controls,e)
+   btn(controls,'rotate-ccw','Retry search',()=>find(page))
+  }
+  try{
+   const r=await hubAsk('search',{text:input.value,kind:kind.value,sort:sort.value,page})
+   if(mine!==seq||!results.isConnected)return
+   controls.replaceChildren()
+   const before=seen.size
+   for(const m of r.rows){
+    if(seen.has(m.repo))continue
+    seen.add(m.repo)
+    let row=el(results,'button','','check result');row.onclick=()=>showModel(m.repo);icon(row,'box');let t=el(row,'div');el(t,'b',m.repo);el(t,'span',` · ${m.pipeline==='image-text-to-text'?'text and pictures':m.pipeline||'type unknown'} · ${m.license||'licence unknown'}${m.gated?' · access approval needed':''}`);el(t,'small',`${(m.downloads??0).toLocaleString()} downloads · ${m.likes??0} likes`)
+    const fields=values(m)
+    loaded.push([row,fields])
+    ;[license,source,format].forEach((f,i)=>{
+     if(!Array.from(f.options).some(o=>o.value===fields[i]))el(f,'option',fields[i]).value=fields[i]
+    })
+    el(t,'small',(m.format||'Format unknown')+' · '+(m.weightBytes!=null?'about '+gb(m.weightBytes)+' of weights':m.weightCeiling!=null?'compressed weights, at most '+gb(m.weightCeiling):'Weight size not published')+(m.format==='GGUF'?' · unsupported by this runtime':''))
+   }
+   applyFilters()
+   if(!seen.size)el(controls,'p','No models found.','muted').setAttribute('role','status')
+   if(r.warning)retry(new Error(r.warning))
+   else if(r.rows.length===30&&seen.size>before)btn(controls,'plus','Load more models',()=>find(page+1))
+   if(page&&seen.size>before)(loaded.slice(before).find(([row])=>!row.hidden)?.[0]||controls.querySelector('button')||filters.querySelector('summary')).focus()
+  }catch(e){
+   if(mine!==seq||!results.isConnected)return
+   controls.replaceChildren();retry(e)
+  }finally{
+   if(mine===seq){results.setAttribute('aria-busy','false');icons()}
+  }
+ }
+ input.oninput=()=>{
+  ++seq;clearTimeout(timer);controls.replaceChildren();results.replaceChildren();loaded.length=0;count.textContent=''
+  timer=setTimeout(()=>find(),350)
+ }
+ kind.onchange=sort.onchange=()=>find()
+ let imp=el(pane,'div','','row');btn(imp,'folder-input','Use a model folder already on this Mac',()=>act('import',{}));btn(imp,'stethoscope','Check a model folder…',()=>act('doctor',{}))
+ el(pane,'h3','Cloud AI (optional)');let cl=el(pane,'section','','linkcard');el(cl,'p','Answers come from a model running at an online provider through Hugging Face Inference Providers, using your own Hugging Face account and access token. Your message, the recent conversation and text read from your attachments are sent to that provider; pictures are not sent. Usage may be charged to your Hugging Face account according to its plan. DENBOX AI never switches to cloud by itself.','muted');cl.classList.add('cloudcard');let intro=cl.firstChild,cmsg
+ const reveal=n=>{let d=n?.closest('dialog');if(!d)return;let r=n.getBoundingClientRect(),b=d.getBoundingClientRect();if(r.bottom>b.bottom-12)d.scrollTop+=r.bottom-b.bottom+24;else if(r.top<b.top+12)d.scrollTop-=b.top-r.top+24}
+ // Errors and confirmations for this section appear here, next to the controls, not at the top of the page.
+ // Consent and token changes redraw only this section, so the page does not jump away from it.
+ const cact=async(op,args,done,whole)=>{cmsg.hidden=true;try{let r=await hubAsk(op,args);hubRefresh();if(whole){await PAGES.Model();message(done(r));return}drawCloud(r);if(done){let ok=el(cl,'p',done(r),'muted');ok.setAttribute('role','status');reveal(ok)}}catch(e){cmsg.textContent=e.message;cmsg.hidden=false;reveal(cmsg)}}
+ function drawCloud(v){cl.replaceChildren(intro);cmsg=el(cl,'p','','toolerror');cmsg.hidden=true;cmsg.setAttribute('role','alert')
+ let cline=el(cl,'label','','consentline'),consent=el(cline,'input');consent.type='checkbox';consent.checked=v.consent;el(cline,'span','I understand my messages are sent to an online provider when a cloud model is chosen.');consent.onchange=()=>cact('consent',{on:consent.checked})
+ let tr=el(cl,'div','','row'),tok=el(tr,'input');tok.type='password';tok.placeholder=v.token?'Token saved in your Keychain':'hf_… access token';tok.autocomplete='off';tok.setAttribute('aria-label','Hugging Face access token')
+ btn(tr,'key-round',v.token?'Replace token':'Save token',()=>{let t=tok.value.trim();if(!t){cmsg.textContent='Paste your Hugging Face access token into the field first.';cmsg.hidden=false;reveal(cmsg);tok.focus();return}cact('token',{token:t},r=>'Token saved in your Keychain'+(r?.user?' · Hugging Face account: '+r.user:'')+'.')})
+ if(v.token)btn(tr,'trash-2','Remove token',()=>cact('token',{token:''},()=>'Token removed from your Keychain.'))
+ if(!v.consent&&v.token)el(cl,'small','Tick the box above to choose a cloud model.','muted')
+ if(v.consent&&!v.token)el(cl,'small','Save a token to choose a cloud model.','muted')
+ if(v.token&&v.consent){let cr=el(cl,'div','','row'),cq=el(cr,'input');cq.placeholder='Find a hosted model';let cres=el(cl,'div','','checks');const cfind=async()=>{cres.replaceChildren();try{let r=await hubAsk('cloudmodels',{text:cq.value});for(let m of r.rows){let row=el(cres,'div','','check');icon(row,'cloud');let t=el(row,'div');el(t,'b',m.repo);btn(t,'check','Use in the cloud',()=>cact('usecloud',{model:m.repo},()=>'Cloud model chosen: '+m.repo+'. Your next messages go to Hugging Face.',true))}icons()}catch(e){hubError(cres,e)}};cq.onchange=cfind;cfind()}
+ icons()}
+ drawCloud(v)
+ icons();find()
+}
+async function startDownload(repo,commit,size,err){try{await hubAsk('download',{repo,commit});message('Downloading '+repo.split('/').pop()+' ('+gb(size)+'). You can keep chatting meanwhile.');if(pane?.dataset.page==='Model')PAGES.Model()}catch(e){if(err){err.textContent=e.message;err.hidden=false}else message(e.message)}}
+async function showModel(repo){modalStart(repo.split('/').pop());let box=el(modal,'div');el(box,'p','Reading the model’s details from Hugging Face…','muted');icons()
+ try{let d=await hubAsk('details',{repo});if(!modal.open||!box.isConnected)return;box.replaceChildren()
+  let row=(a,b)=>{let r=el(box,'div','','shortcut');el(r,'span',a);el(r,'small',b??'unknown')}
+  row('Repository',d.repo);row('Exact revision',d.commit);row('Licence',d.license);row('Takes',d.kind==='vision'?'text and pictures':'text');row('Download size',d.size==null?'Unknown until the publisher lists file sizes':gb(d.size)+' in '+d.files.length+' files');row('Memory while answering',d.need?'about '+d.need+' GB (estimate)':'unknown');row('Context length',d.context?d.context.toLocaleString()+' tokens':'unknown');row('Access',d.gated?'publisher approval needed':'public')
+  let st=el(box,'p','','check '+(d.status==='supported'?'ok':'fail'));icon(st,d.status==='supported'?'circle-check':'circle-x');el(st,'span',d.status==='supported'?' Initial checks passed. A test answer will run after download.':(d.status==='unknown'?' Compatibility unverified. ':' Incompatible. ')+(d.reasons.join(' ')||'unknown reason'))
+  let src=el(box,'p');let a=el(src,'a','View on Hugging Face');a.href=d.source;a.href='#';a.onclick=e=>{e.preventDefault();hubAsk('source',{repo:d.repo}).catch(x=>message(x.message))}
+  if(d.card){let det=el(box,'details');el(det,'summary','Model card (written by the publisher; shown as text only)');el(det,'pre',d.card).className='card'}
+  if(d.status==='supported'){let go=command('download','Download '+gb(d.size),()=>startDownload(d.repo,d.commit,d.size));go.className='primary'}
+  command('x','Close',()=>{});icons()}catch(e){box.replaceChildren();hubError(box,e)}}
+function getStarted(){modalStart('Get started with DENBOX AI');el(modal,'p','DENBOX AI needs an AI model to answer. Choose how:','muted')
+ const describe=r=>[r.chip||'This Mac',r.architecture,r.memory+' GB memory',(r.available==null?r.free+' GB':gb(r.available))+' free storage'].filter(Boolean).join(' · ')
+ const summary=el(modal,'p',hubState?describe(hubState):'Checking this Mac…','muted')
+ const rec=el(modal,'div','','checks'),local=el(rec,'section','','linkcard perm')
+ local.setAttribute('aria-live','polite')
+ local.tabIndex=-1
+ const navigate=e=>{
+  if(!modal.contains(rec)||e.key!=='Tab'||e.altKey||e.ctrlKey||e.metaKey)return
+  const buttons=[...modal.querySelectorAll('button:enabled,select:enabled')].filter(b=>b.getClientRects().length)
+  if(!buttons.length)return
+  const i=buttons.indexOf(document.activeElement)
+  e.preventDefault()
+  buttons[i<0?(e.shiftKey?buttons.length-1:0):(i+(e.shiftKey?-1:1)+buttons.length)%buttons.length].focus()
+ }
+ modal.addEventListener('keydown',navigate)
+ modal.addEventListener('close',()=>{
+  modal.removeEventListener('keydown',navigate)
+  if(!modal.open&&modal.contains(rec))q.focus()
+ },{once:true})
+ const check=async()=>{
+  const retrying=local.contains(document.activeElement)
+  if(retrying)local.focus()
+  local.replaceChildren();el(local,'p','Checking local model recommendations…','muted')
+  let r
+  try{r=await hubAsk('recommend')}catch{r=null}
+  if(!modal.open||!modal.contains(local))return
+  local.replaceChildren()
+  const rows=r?.recommended||[]
+  if(r)summary.textContent=describe(r)
+  const h=el(local,'div','','row');icon(h,'sparkles');el(h,'b','Recommended local AI')
+  const titles={small:'Small',compact:'Compact',balanced:'Balanced'}
+  const preferred=rows.find(m=>m.repo===r.preferred)||rows.find(m=>m.status==='supported')||rows[0]
+  let select
+  if(rows.length>1){
+   select=el(local,'select')
+   select.setAttribute('aria-label','Local model')
+   for(const m of rows){
+    const suffix=m.status==='incompatible'?' · Unsupported':m.status!=='supported'?' · Unverified':m.storage?.shortfall?' · Low storage':m.repo===r.preferred?' · Suggested':''
+    el(select,'option',`${titles[m.tier]||m.tier} · ${m.repo.split('/').pop()}${suffix}`).value=m.repo
+   }
+   select.value=preferred.repo
+  }
+  const detail=el(local,'div')
+  const draw=pick=>{
+   detail.replaceChildren()
+   if(!pick||pick.status!=='supported'){
+    el(detail,'small',!pick||pick.status==='unknown'?'Could not check recommendations. Try again or browse for a model already on this Mac.':pick.reasons?.join(' ')||'This model is incompatible with the local runtime.','muted')
+    btn(el(detail,'div','','row'),'search','Retry check',check)
+   }else{
+    const label=select?(pick.kind==='vision'?'Text and pictures':'Text only'):pick.repo.split('/').pop()
+    el(detail,'small',`${label} · download ${gb(pick.size)} · about ${pick.need} GB memory while answering (estimate). Supported model type. Works offline after setup.`)
+    if(pick.storage?.shortfall>0){
+     el(detail,'p',`A fresh download needs ${gb(pick.storage.required)} including 2 GB of reserve space. Free up ${gb(pick.storage.shortfall)} or choose a smaller model.`,'toolerror')
+     btn(el(detail,'div','','row'),'search','Retry check',check)
+    }else{
+     const go=btn(el(detail,'div','','row'),'download','Download and set up',()=>{startDownload(pick.repo,pick.commit,pick.size);setPref('setup.done','1');modal.close();settings('Model')})
+     go.className='primary'
+    }
+   }
+   icons()
+  }
+  if(select)select.onchange=()=>draw(rows.find(m=>m.repo===select.value))
+  draw(preferred)
+  icons()
+  if(retrying&&document.activeElement===local)local.querySelector('button')?.focus()
+ }
+  let b2=el(rec,'section','','linkcard perm');let h2=el(b2,'div','','row');icon(h2,'search');el(h2,'b','Browse AI models');el(b2,'small','Search MLX models on Hugging Face, or use a model folder you already have.');const browse=btn(el(b2,'div','','row'),'arrow-right','Browse',()=>{setPref('setup.done','1');modal.close();settings('Model')})
+  let c=el(rec,'section','','linkcard perm');let h3=el(c,'div','','row');icon(h3,'cloud');el(h3,'b','Use cloud AI, no download');el(c,'small','Uses your Hugging Face account and access token. Messages are sent to an online provider and usage may be charged.');btn(el(c,'div','','row'),'arrow-right','Set up cloud',()=>{setPref('setup.done','1');modal.close();settings('Model')})
+  command('x','Skip for now',()=>setPref('setup.done','1'));icons();browse.focus();check()
+}
+setTimeout(()=>hubRefresh().catch(()=>{}),300)

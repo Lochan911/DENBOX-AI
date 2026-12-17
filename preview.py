@@ -1,0 +1,32 @@
+from html import escape
+def preview(f):
+ if f.suffix=='.pdf':return pdf(f)
+ if f.suffix=='.docx':
+  from docx import Document
+  from docx.table import Table
+  from docx.text.paragraph import Paragraph
+  doc=Document(f);body=''
+  for node in doc.element.body.iterchildren():
+   if node.tag.endswith('}p'):
+    p=Paragraph(node,doc);name=p.style.name if p.style is not None else ''
+    tag='h2' if name.startswith(('Heading','Title')) else 'li' if name.startswith('List') else 'p'
+    if p.text.strip():body+='<'+tag+'>'+escape(p.text)+'</'+tag+'>'
+   elif node.tag.endswith('}tbl'):
+    body+='<table>'+''.join('<tr>'+''.join('<td>'+escape(c.text)+'</td>' for c in r.cells)+'</tr>' for r in Table(node,doc).rows)+'</table>'
+ elif f.suffix=='.xlsx':
+  from openpyxl import load_workbook
+  body='<table>'+''.join('<tr>'+''.join('<td>'+escape(str(x))+'</td>' for x in row)+'</tr>' for row in load_workbook(f).active.values)+'</table>'
+ else:
+  from pptx import Presentation
+  body=''.join('<section>'+'<br><br>'.join(escape(x.text) for x in s.shapes if x.has_text_frame)+'</section>' for s in Presentation(f).slides)
+ return ('<meta charset=utf-8><style>body{font:16px/1.55 system-ui;padding:16px}table{border-collapse:collapse;margin:10px 0;width:100%}h2{font-size:18px;margin:18px 0 6px}td,section{padding:12px;border:1px solid #ccd;margin-bottom:12px;vertical-align:top}section{min-height:180px}p:first-child,tr:first-child{font-weight:bold;color:teal}</style>'+body).encode()
+def pdf(f):
+ import Quartz as Q,AppKit as A,base64
+ doc=Q.PDFDocument.alloc().initWithURL_(A.NSURL.fileURLWithPath_(str(f.absolute())))
+ pages=[]
+ for i in range(min(doc.pageCount(),20)):
+  img=doc.pageAtIndex_(i).thumbnailOfSize_forBox_((800,1140),0)
+  rep=A.NSBitmapImageRep.imageRepWithData_(img.TIFFRepresentation())
+  png=rep.representationUsingType_properties_(A.NSBitmapImageFileTypePNG,{})
+  pages.append('<img style="width:100%" src="data:image/png;base64,'+base64.b64encode(bytes(png)).decode()+'">')
+ return ''.join(pages).encode()

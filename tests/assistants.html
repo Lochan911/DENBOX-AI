@@ -1,0 +1,78 @@
+<script>
+const part=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=180000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,600)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const button=(root,re)=>[...root.querySelectorAll('button')].find(b=>re.test(b.textContent))
+const tcard=re=>[...pane.querySelectorAll('.linkcard')].find(c=>re.test(c.textContent))
+const body=a=>a.split('**Sources**')[0].split('*This answer cites no passage')[0]
+const roomOf=()=>all.find(r=>r[0]===current)
+async function ask(text){let before=rows.length;fill(text);go.click();await until(()=>busy,'start '+text,30000);await until(()=>!busy&&rows.length>before&&rows.at(-1)[2]!==null,'answer '+text,480000);return rows.at(-1)[2]}
+async function makeAsst(name,text,docs){
+ settings('Assistants');await until(()=>button(pane,/New assistant/),'page');button(pane,/New assistant/).click()
+ await until(()=>$('asstname')&&!/Loading/.test(pane.textContent),'form',20000)
+ $('asstname').value=name;$('asstinstr').value=text
+ for(let c of pane.querySelectorAll('input[type=checkbox]'))c.checked=docs.includes(c.parentNode.textContent)
+ let n=assistants.length;button(pane,/^Save$/).click();await until(()=>assistants.length===n+1&&tcard(new RegExp('^'+name)),'saved '+name,20000)
+}
+async function first(){
+ await until(()=>all.length,'load');setPref('motion','Reduced');setPref('knowledge','0');await wait(300)
+ check('the sidebar has an Assistants button',[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='Assistants'))
+ knowDo('add');await until(()=>knowLast&&!knowState.adding&&knowState.docs.length===3,'documents added',300000)
+ settings('Assistants');await until(()=>/No assistants yet/.test(pane.textContent),'empty page',20000)
+ check('Assistants is a page in Preferences, empty at first',[...document.querySelectorAll('.pages button')].some(b=>b.dataset.page==='Assistants'))
+ // Failure path: saving without a name is refused, with the reason, and nothing is saved.
+ check('the New assistant button is drawn with its words, not narrowed to an icon',button(pane,/New assistant/).offsetWidth>100,button(pane,/New assistant/).offsetWidth)
+ button(pane,/New assistant/).click();await until(()=>$('asstname')&&pane.querySelector('input[type=checkbox]'),'form',20000)
+ check('Save and Cancel are drawn with their words',button(pane,/^Save$/).offsetWidth>50&&button(pane,/Cancel/).offsetWidth>50,button(pane,/^Save$/).offsetWidth)
+ check('the form lists the documents in Knowledge',pane.querySelectorAll('input[type=checkbox]').length===3,pane.textContent.slice(0,300))
+ $('asstinstr').value='Something';button(pane,/^Save$/).click();await wait(600)
+ check('saving without a name is refused with a reason',!$('assterror').hidden&&/Give the assistant a name/.test($('assterror').textContent)&&!assistants.length)
+ button(pane,/Cancel/).click();await wait(300)
+ await makeAsst('Pirate','Always answer in the voice of a pirate. Begin every answer with the word "Arr".',[])
+ await makeAsst('Telescope helper','Answer in at most two sentences.',['telescope.txt'])
+ check('each card says what it answers from',/Answers like an ordinary chat/.test(tcard(/^Pirate/).textContent)&&/Answers only from 1 document/.test(tcard(/^Telescope/).textContent))
+ await snap('assistants-page')
+ button(tcard(/^Pirate/),/New chat/).click();await until(()=>roomOf()?.[12]===assistants.find(a=>a[1]==='Pirate')[0]&&!$('asstChip').hidden,'pirate chat',20000)
+ check('a new chat with an assistant is named after it and shows it',roomOf()[1]==='Pirate'&&/Pirate/.test(thread.querySelector('.empty h1').textContent)&&$('asstChip').textContent==='Pirate',roomOf()[1])
+ check('without documents of its own, the Knowledge switch stays available',!knowButton.hidden)
+ let a=await ask('What is 17 plus 25? Give the number.')
+ check('Qwen4 follows the assistant’s instructions',/^\W*arr/i.test(a)&&/42/.test(a),a)
+ check('an assistant without documents cites none',!/Sources|cites no passage/.test(a),a)
+ palette();let c=button(modal,/New chat with Telescope helper/);check('the command list offers a new chat with each assistant',!!c);c.click()
+ await until(()=>roomOf()?.[1]==='Telescope helper'&&!$('asstChip').hidden,'telescope chat',20000)
+ check('with documents of its own, its chip shows and the Knowledge switch is hidden',knowButton.hidden&&/answers only from its document/.test($('asstChip').title),$('asstChip').title)
+ a=await ask('How big is the telescope mirror?')
+ check('it answers from its own document, with the source',/2\.4/.test(body(a))&&/\*\*Sources\*\*[\s\S]*telescope\.txt/.test(a),a)
+ a=await ask('How many days of paid leave do staff get per year?')
+ check('it does not use documents it was not given',!/\b28\b/.test(body(a))&&!/handbook/.test(a),a)
+ await snap('assistant-answer')
+ // Failure path: its document is removed from Knowledge.
+ let doc=knowState.docs.find(d=>d.name==='telescope.txt').id;await knowDo('remove',{doc})
+ a=await ask('How big is the telescope mirror?')
+ check('when its documents were removed, it says so instead of answering from elsewhere',/no longer in Knowledge/.test(a)&&!/2\.4/.test(a),a)
+ settings('Assistants');button(tcard(/^Telescope/),/Edit/).click();await until(()=>/removed from Knowledge/.test(pane.textContent),'edit shows removal',20000)
+ check('its page says a chosen document was removed',/1 chosen document was removed from Knowledge/.test(pane.textContent))
+ button(pane,/Cancel/).click();await wait(300)
+ // Rename, then delete one through the confirmation.
+ button(tcard(/^Pirate/),/Edit/).click();await until(()=>$('asstname')?.value==='Pirate','edit form',20000)
+ $('asstname').value='Pirate captain';button(pane,/^Save$/).click();await until(()=>tcard(/^Pirate captain/),'renamed',20000)
+ let telescopeRoom=current
+ button(tcard(/^Telescope/),/Delete/).click();await until(()=>/Delete the assistant “Telescope helper”\?/.test(modal.textContent),'confirm',10000)
+ check('deleting asks first and says its chats stay',/Its chats stay/.test(modal.textContent))
+ button(modal,/^Delete$/).click();await until(()=>assistants.length===1,'deleted',20000)
+ modal.close();await wait(300)
+ check('after deleting, its chat stays with its messages, as an ordinary chat',current===telescopeRoom&&rows.length===3&&roomOf()[12]===null&&$('asstChip').hidden&&!knowButton.hidden,JSON.stringify(roomOf()))
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+}
+async function second(){
+ await until(()=>all.length,'load');await wait(500)
+ check('after reopening, the assistant is still there, renamed',assistants.length===1&&assistants[0][1]==='Pirate captain',JSON.stringify(assistants))
+ let r=all.find(x=>x[12]===assistants[0][0]);check('after reopening, its chat is still linked to it',!!r)
+ post('select',{id:r[0]});await until(()=>current===r[0]&&!$('asstChip').hidden,'open pirate chat',20000)
+ check('its chip shows the new name',$('asstChip').textContent==='Pirate captain')
+ let a=await ask('Name one colour of the sky. One word.')
+ check('after reopening, Qwen4 still follows its instructions',/^\W*arr/i.test(a),a)
+}
+setTimeout(async()=>{try{await (part==='first'?first():second())}catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,120))}post('test',{result:JSON.stringify(log)})},700)
+</script>

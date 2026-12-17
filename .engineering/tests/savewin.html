@@ -1,0 +1,39 @@
+<script>
+// The app's real save panel (pressed by a timer in the test harness) and the real Finder reveal behind Open Logs.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms)),mode=REQUEST_HERE
+ const until=async(f,what,ms=15000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(60)}}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,600)])
+ let said,plan,notices,after
+ try{
+  await until(()=>all.length,'load',30000);setPref('motion','Reduced')
+  said=()=>notice.hidden?'':notice.textContent
+  plan=(folder,press,lock=false)=>post('harness',{write:'panel-plan',text:JSON.stringify({folder,press,lock})})
+ // Every notice the app shows is kept, because a notice hides itself after a moment.
+  notices=[];new MutationObserver(()=>{let t=said();if(t&&notices.at(-1)!==t)notices.push(t)}).observe(notice,{childList:true,subtree:true,characterData:true,attributes:true})
+  after=async(label,act,expect,ms=12000)=>{let n=notices.length;act();try{await until(()=>notices.slice(n).some(t=>expect.test(t)),label,ms);check(label,true)}catch(e){check(label,false,'notices: '+JSON.stringify(notices.slice(n)))}await wait(300)}
+  if(mode==='nolog'){
+   let v=await healthAsk('logs');post('error',{text:'INFO Open Logs without a log file says: '+JSON.stringify(v.done||[])})
+   check('Open Logs without a log file says so instead of doing nothing',(v.done||[]).some(t=>/no log/i.test(t)),JSON.stringify(v.done))
+  }else{
+   fill('When is high water?');go.click();await until(()=>rows.length&&rows.at(-1)[2]!==null&&!busy,'answer',20000)
+   const answer=rows.at(-1)[2]
+   plan('answer','save');await after('Save answer: the app says Saved',()=>post('saveText',{text:answer}),/^Saved$/)
+   plan('cancel','cancel');let n=notices.length;post('saveText',{text:answer});await wait(3500);check('Cancel: the app says nothing was saved',!notices.slice(n).length,JSON.stringify(notices.slice(n)))
+   plan('chat-md','save');await after('Save conversation as Markdown: the app says so',()=>post('exportChat',{id:current}),/Saved the conversation as Markdown/)
+   plan('chat-html','save');await after('Save conversation as HTML: the app says so',()=>post('exportChat',{id:current,format:'html'}),/Saved the conversation as HTML/)
+   plan('chats','save');n=notices.length;post('exportChats');await wait(3500);post('error',{text:'INFO after Export chats the app said: '+JSON.stringify(notices.slice(n))})
+   check('Export chats: the app confirms',notices.slice(n).some(t=>/export|saved/i.test(t)),JSON.stringify(notices.slice(n)))
+   plan('report','save');let v=await healthAsk('export');check('Diagnostic report: the app says it was saved',(v.done||[]).some(t=>/Report saved/.test(t)),JSON.stringify(v.done))
+   plan('locked','save',true);await after('Failed save of an answer: the app says it could not save',()=>post('saveText',{text:answer}),/could not|not saved/i)
+   plan('locked-report','save',true);let w=null,why=''
+   try{w=await healthAsk('export')}catch(e){why=e.message}
+   post('error',{text:'INFO failed report save: '+JSON.stringify(w&&w.done)+' '+why})
+   check('Failed save of the report: the app says it could not save, and does not claim it was saved',/could not|not saved/i.test(why+JSON.stringify(w&&w.done||''))&&!/Report saved/.test(JSON.stringify(w&&w.done||'')),why+JSON.stringify(w&&w.done))
+   check('after the failed saves the app still answers',await (async()=>{let c=rows.length;fill('And low water?');go.click();try{await until(()=>rows.length>c&&rows.at(-1)[2]!==null&&!busy,'second answer',20000);return true}catch(e){return false}})())
+   let l=await healthAsk('logs');check('Open Logs with a log file: no message is needed',!(l.done||[]).length,JSON.stringify(l.done))
+  }
+ }catch(e){check('script',false,e.message+' | notices '+JSON.stringify(notices.slice(-4)))}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

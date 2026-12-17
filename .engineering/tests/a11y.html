@@ -1,0 +1,65 @@
+<script>
+// Accessible names: walks the main window, menus, every Preferences page and the other dialogs, and lists
+// every visible control VoiceOver could not name, every picture without a text alternative and every
+// form field with no label.
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ const seen=e=>{if(!e.getClientRects().length)return false;for(let p=e;p;p=p.parentElement){let s=getComputedStyle(p);if(s.visibility==='hidden'||s.display==='none'||p.hidden)return false}let d=e.closest('dialog');return !d||d.open}
+ const text=e=>(e.innerText||e.textContent||'').replace(/\s+/g,' ').trim()
+ const nameOf=e=>{
+  let by=e.getAttribute('aria-labelledby');if(by){let t=by.split(/\s+/).map(i=>document.getElementById(i)).filter(Boolean).map(text).join(' ').trim();if(t)return t}
+  let l=(e.getAttribute('aria-label')||'').trim();if(l)return l
+  if(e.labels&&e.labels.length){let t=[...e.labels].map(text).join(' ').trim();if(t)return t}
+  if(/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)){if(e.type==='button'||e.type==='submit')return e.value;return ''}
+  let t=text(e);if(t)return t
+  let img=e.querySelector('img[alt]');if(img&&img.alt.trim())return img.alt.trim()
+  return (e.getAttribute('title')||'').trim()
+ }
+ const what=e=>(e.tagName.toLowerCase()+(e.id?'#'+e.id:'')+(e.className&&typeof e.className==='string'?'.'+e.className.trim().split(/\s+/).join('.'):'')+(e.type&&e.tagName==='INPUT'?'['+e.type+']':'')+(e.placeholder?' placeholder="'+e.placeholder+'"':'')+' in '+(e.parentElement?.className||e.parentElement?.tagName||'')).slice(0,160)
+ const found=new Map();let looked=0,views=[]
+ const audit=view=>{
+  views.push(view)
+  for(let e of document.querySelectorAll('button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=checkbox],[role=switch],[role=tab],[role=menuitem],[role=slider],[contenteditable=true],[tabindex]:not([tabindex="-1"])')){
+   if(!seen(e))continue;looked++
+   if(!nameOf(e)){let k=what(e);if(!found.has(k))found.set(k,view+': unnamed control '+k)}
+  }
+  for(let i of document.querySelectorAll('img,canvas,[role=img]')){if(!seen(i))continue;looked++
+   if(i.tagName==='IMG'&&!i.hasAttribute('alt')||i.getAttribute('role')==='img'&&!i.getAttribute('aria-label')||i.tagName==='CANVAS'&&!i.getAttribute('aria-label')&&i.getAttribute('aria-hidden')!=='true'){let k=what(i);if(!found.has(k))found.set(k,view+': picture without text '+k)}}
+  for(let s of document.querySelectorAll('svg')){if(!seen(s)||s.closest('button,a,[role=button],[aria-hidden=true]'))continue
+   if(s.getAttribute('aria-hidden')!=='true'&&!s.getAttribute('aria-label')&&!s.querySelector('title')){let k='svg.'+(s.getAttribute('class')||'')+' in '+(s.parentElement?.className||s.parentElement?.tagName);if(!found.has(k))found.set(k,view+': icon not hidden from VoiceOver '+k)}}
+ }
+ const ev={clientX:40,clientY:40,pageX:40,pageY:40,preventDefault(){},stopPropagation(){},target:document.body,currentTarget:document.body}
+ try{
+  for(let i=0;i<200&&!all.length;i++)await wait(25)
+  for(let i=0;i<100&&!document.querySelector('.assistant');i++)await wait(50)
+  await wait(300);audit('main window')
+  sortMenu(ev);await wait(100);audit('sort menu');closeMenu()
+  let t=rows.at(-1);if(t){messageMenu(ev,t[0],t[1]||'q',t[2]||'a','',null);await wait(100);audit('message menu');closeMenu()}
+  options(all[0][0],ev);await wait(100);audit('chat menu');closeMenu();if(modal.open)modal.close()
+  settings('General');await wait(200)
+  for(let page of [...modal.querySelectorAll('.pages button')].map(b=>b.dataset.page)){settings(page);await wait(700);audit('Preferences '+page)}
+  modal.close();palette();await wait(150);audit('Commands');modal.close()
+  library();await wait(700);audit('Files');modal.close()
+  reasoning();await wait(100);audit('Reasoning');modal.close()
+  show('trash');await wait(300);audit('Trash');show('trash');await wait(200)
+  post('donate');for(let i=0;i<60&&!modal.open;i++)await wait(50);await wait(300);audit('Support');if(modal.open)modal.close()
+  getStarted();await wait(300);audit('Get started');modal.close()
+  asstEdit();await wait(500);audit('Assistant editor');modal.close()
+  projectMenu(all[0]);await wait(100);audit('Move to project');modal.close()
+  if(t&&typeof answerWith==='function'){answerWith(t[0],t[1]||'q',null);await wait(400);audit('Answer again with');modal.close()}
+  await codeMode(true);await wait(800);audit('Code workspace');if(typeof agentMode==='function'){agentMode(true);await wait(400);audit('Coding agent');agentMode(false)}await codeMode(false);await wait(200)
+  confirmBox('Delete?','x','Delete',()=>{});await wait(50);audit('confirmation');modal.close()
+  form('Name','',()=>{});await wait(50);audit('form');modal.close()
+  // Notices are read out: an always-present polite live region receives each one, and stays invisible.
+  let live=$('announce');if(!live||live.getAttribute('role')!=='status'||live.getAttribute('aria-live')!=='polite')throw Error('no polite live region for notices')
+  if(!live.getClientRects().length||live.getBoundingClientRect().width>1)throw Error('the live region must stay in the page but take no space')
+  message('Chat moved to Trash','Undo',()=>{});await wait(150);if(live.textContent!=='Chat moved to Trash')throw Error('a notice was not passed to the live region: '+live.textContent)
+  message('Chat moved to Trash');await wait(20);if(live.textContent)throw Error('the same notice twice must be cleared first so it is read again');await wait(150);if(live.textContent!=='Chat moved to Trash')throw Error('repeated notice not announced')
+  notice.hidden=true
+  let list=[...found.values()]
+  if(!looked)throw Error('nothing was audited')
+  if(list.length)throw Error(list.length+' problems in '+views.length+' views ('+looked+' items): '+list.join(' || '))
+  post('test',{result:'PASS accessible names: '+looked+' items in '+views.length+' views, every control named, every picture described; notices go to a polite live region'})
+ }catch(e){post('test',{result:'FAIL accessible names: '+e.message})}
+})()
+</script>

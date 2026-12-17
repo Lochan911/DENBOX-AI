@@ -1,0 +1,15 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=30000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+async function run(){
+ await until(()=>notice.textContent.includes('Moved to the Trash'),'removed message')
+ check('after reopening it says what went to the Trash and how to get it back',/Chats, files.*Logs/.test(notice.textContent)&&notice.textContent.includes('put it back'),notice.textContent)
+ check('the message can be read by VoiceOver',$('announce').textContent.includes('Moved to the Trash'))
+ await until(()=>all.length>0,'chat list')
+ check('the chat list starts empty',all.length===1&&!rows.length,all.length+' chats, '+rows.length+' messages')
+ await wait(1500)
+ check('the chosen model is unchanged',!/No AI model chosen/.test(modelLabel()),modelLabel())
+}
+run().catch(e=>check('script',false,e.message)).finally(()=>post('test',{result:JSON.stringify(log)}))
+</script>

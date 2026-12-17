@@ -1,0 +1,78 @@
+<script>
+// Attachments in the real window with a stand-in engine: nothing is sent until Send, one message per Send,
+// text and files travel together, one file can be removed, a refused file does not erase the text.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(50)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,400)])
+ const state=()=>composerBox.dataset.state,chips=()=>[...attachbar.querySelectorAll('.chip')],turns=()=>rows.length
+ const text=(name,body,type='text/plain')=>new File([body],name,{type})
+ async function picture(){let c=document.createElement('canvas');c.width=300;c.height=160;let g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,300,160);g.fillStyle='#c22';g.fillRect(20,20,120,120);return new File([await new Promise(r=>c.toBlob(r,'image/png'))],'sign.png',{type:'image/png'})}
+ try{
+  await until(()=>all.length,'load');setPref('motion','Reduced')
+  check('empty: Send is disabled',state()==='EMPTY'&&go.disabled,state())
+  fill('   \n ');go.click();q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await wait(400)
+  check('spaces only: nothing sent, Send stays disabled',turns()===0&&go.disabled,state()+' '+turns())
+  fill('')
+  addFiles([await picture()])
+  await until(()=>staged.length===1&&state()==='READY','picture prepared')
+  check('picture card: thumbnail, name, size',!!chips()[0].querySelector('img')&&chips()[0].textContent.includes('sign.png')&&/KB|bytes|B/.test(chips()[0].textContent),chips()[0].textContent)
+  await wait(1500)
+  check('attaching alone sends nothing',turns()===0&&!busy,turns())
+  fill('JUNIPER-QUESTION what is the room called?')
+  addFiles([text('note-a.txt','Booking note: the meeting room is called Juniper.'),text('removed.txt','should never be sent')])
+  check('typing continues while files are prepared',q.value.startsWith('JUNIPER-QUESTION'),q.value)
+  await until(()=>staged.length===3&&state()==='READY','three prepared')
+  check('three cards',chips().length===3,chips().length)
+  let rm=chips().find(c=>c.textContent.includes('removed.txt')),x=rm&&rm.querySelector('button')
+  check('each card has a named remove button',!!x&&!!(x.getAttribute('aria-label')||x.title),x&&x.outerHTML.slice(0,200))
+  x&&x.click();await until(()=>staged.length===2,'one removed')
+  check('removing one keeps the text and the other two',chips().length===2&&q.value.startsWith('JUNIPER-QUESTION')&&!attachbar.textContent.includes('removed.txt'),attachbar.textContent)
+  // a file whose contents are not what its name says
+  addFiles([text('fake.png','this is plain text, not a picture','image/png')])
+  await wait(2500)
+  check('a refused file leaves the text and the good files',q.value.startsWith('JUNIPER-QUESTION')&&staged.length===2,'staged '+staged.length+' / '+attachbar.textContent.slice(0,200))
+  let bad=chips().find(c=>c.textContent.includes('fake.png'))
+  check('the refused file says why, or is not kept',!bad||bad.textContent.length>'fake.png'.length+3,bad&&bad.textContent)
+  post('snapshot',{file:'shot-attach-ready'});await wait(600)
+  if(bad){let b=bad.querySelector('button[aria-label^="Remove"],button[title^="Remove"]')||[...bad.querySelectorAll('button')].pop();b&&b.click();await wait(500)}
+  await until(()=>state()==='READY','ready to send, state '+state())
+  go.click();go.click();q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));go.click()
+  await until(()=>turns()>=1,'sent')
+  check('box cleared at once',q.value===''&&chips().length===0,q.value)
+  check('rapid clicks and Enter send one message',turns()===1,turns())
+  let a=rows.at(-1)
+  check('the stored message has its text and two attachments',a[1].startsWith('JUNIPER-QUESTION')&&JSON.parse(a[9]||'[]').length===2,a[9])
+  await until(()=>!busy,'answer');await wait(300)
+  let sec=document.getElementById('t'+rows.at(-1)[0])
+  check('my message shows both attachments',sec&&sec.textContent.includes('sign.png')&&sec.textContent.includes('note-a.txt'),sec&&sec.textContent.slice(0,300))
+  check('answer shown',sec&&sec.textContent.includes('Stand-in answer.'),'')
+  post('snapshot',{file:'shot-attach-sent'});await wait(600)
+  // drop, paste and input-method composing, with real DOM events
+  let dt=new DataTransfer();dt.items.add(text('dropped.txt','dropped body'))
+  let ev=new Event('drop',{bubbles:true,cancelable:true});ev.dataTransfer=dt;document.dispatchEvent(ev)
+  await until(()=>staged.length===1&&state()==='READY','dropped file prepared')
+  check('a dropped file is staged, not sent',chips().length===1&&attachbar.textContent.includes('dropped.txt')&&turns()===1,attachbar.textContent)
+  let ct=new DataTransfer();ct.items.add(await picture())
+  let pe=new Event('paste',{bubbles:true,cancelable:true});pe.clipboardData=ct;document.dispatchEvent(pe)
+  await until(()=>staged.length===2&&state()==='READY','pasted picture prepared')
+  check('a pasted picture is staged, not sent',chips().length===2&&turns()===1,chips().length)
+  fill('nihongo')
+  q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing:true}));await wait(600)
+  check('Enter while composing with an input method does not send',turns()===1&&q.value==='nihongo'&&!busy,turns())
+  q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,shiftKey:true}));await wait(400)
+  check('Shift+Enter does not send',turns()===1,turns())
+  for(const c of chips()){let b=c.querySelector('button');b&&b.click();await wait(250)}
+  await until(()=>staged.length===0,'cards removed');fill('')
+  check('removing every file and the text returns to EMPTY with Send disabled',state()==='EMPTY'&&go.disabled,state())
+  // attachment only
+  addFiles([text('only.txt','attachment-only body')])
+  await until(()=>staged.length===1&&state()==='READY','attachment-only ready')
+  check('a file with no text enables Send but sends nothing by itself',!go.disabled&&turns()===1,state())
+  await wait(1200);check('still not sent after waiting',turns()===1,turns())
+  go.click();await until(()=>turns()===2,'second sent');await until(()=>!busy,'second answer')
+  check('attachment-only message stored with its file',JSON.parse(rows.at(-1)[9]||'[]').length===1,rows.at(-1)[9])
+ }catch(e){check('script',false,e.message+' | state '+composerBox.dataset.state+' staged '+staged.length+' turns '+rows.length)}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

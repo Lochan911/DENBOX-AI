@@ -1,0 +1,618 @@
+"""Model hub: the installed-model registry, the Hugging Face catalog, verified downloads and compatibility.
+
+Runs in the app (host side). Only documented Hugging Face HTTPS endpoints are used:
+  GET https://huggingface.co/api/models?search=&filter=&sort=&limit=&expand=…        (catalog search)
+  GET https://huggingface.co/api/models/{repo}/revision/{rev}?blobs=true          (files, sizes, hashes)
+  GET https://huggingface.co/{repo}/resolve/{commit}/{file}                         (file download)
+Nothing here runs code from a model repository. Models that need custom code are refused, except an owner's
+already-installed checkpoint that runs through their own oMLX installation (see `local_entries`).
+"""
+import fcntl, hashlib, http.client, json, os, pathlib, random, re, shutil, ssl, threading, time, urllib.error, urllib.parse, urllib.request
+
+HUB = 'https://huggingface.co'
+ROOT = pathlib.Path('models')                    # inside the per-user data folder, outside the signed app
+REGISTRY = ROOT / 'registry.json'
+STAGING = ROOT / '.partial'
+ACTIVE = pathlib.Path('active-model.json')       # read by q4run (which interpreter) and qwen.py (how to load)
+REPO = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$')
+COMMIT = re.compile(r'^[0-9a-f]{40}$')
+SAFE_FILE = re.compile(r'^(?!.*(^|/)\.)[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$')  # no part may start with a dot: no '..', no hidden files
+NEEDED = re.compile(r'(\.safetensors|\.json|\.jinja|tokenizer\.model|tiktoken\.model|\.tiktoken|merges\.txt|vocab\.txt)$')
+UA = 'DENBOX-AI/1.0 (model hub)'
+
+# Recommended picks: safetensors, no repository code, permissive licences. Measured only on the build Mac (docs/BENCHMARKS.md).
+RECOMMENDED = [
+    dict(tier='compact', repo='mlx-community/Qwen3-VL-4B-Instruct-4bit', min_gb=16, note='Reads text and pictures. For Macs with 16 GB or more.'),
+    dict(tier='balanced', repo='mlx-community/Qwen3-8B-4bit', min_gb=24, note='Stronger writing and reasoning. Text only.'),
+    dict(tier='small', repo='mlx-community/Qwen3-1.7B-4bit', min_gb=8, note='For Macs with 8 GB. Quick, but less capable.'),
+]
+
+
+class HubError(Exception):
+    def __init__(self, message, retry=False, status=None, wait=None):
+        super().__init__(message); self.retry = retry; self.status = status; self.wait = wait   # wait: seconds the server asked for, if it said
+
+
+def _context():
+    return ssl.create_default_context()        # normal certificate checks; never disabled
+
+
+class _Redirect(urllib.request.HTTPRedirectHandler):
+    """Downloads are redirected to Hugging Face's file servers. Only HTTPS is followed, and the access token is
+    never sent to another host."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != 'https': raise HubError('Refused a redirect that is not HTTPS.')
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).hostname != urllib.parse.urlsplit(req.full_url).hostname:
+            new.remove_header('Authorization')
+        if new is not None and req.has_header('Range'): new.add_header('Range', req.get_header('Range'))
+        return new
+
+
+_opener = urllib.request.build_opener(_Redirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
+def _get(url, token=None, timeout=20, headers=None):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != 'https' or u.hostname != 'huggingface.co':
+        raise HubError('Refused an address outside huggingface.co')
+    h = {'User-Agent': UA, **(headers or {})}
+    if token: h['Authorization'] = 'Bearer ' + token
+    try:
+        return _opener.open(urllib.request.Request(url, headers=h), timeout=timeout)
+    except urllib.error.HTTPError as e:
+        msg = {401: 'Hugging Face did not accept the access token.', 403: 'This model needs access approval on Hugging Face.',
+               404: 'That model or file was not found.', 429: 'Hugging Face is limiting requests. Trying again shortly.'}.get(e.code, 'Hugging Face answered %d.' % e.code)
+        try: wait = float(e.headers.get('Retry-After'))
+        except (TypeError, ValueError, AttributeError): wait = None
+        raise HubError(msg, retry=e.code == 429 or e.code >= 500, status=e.code, wait=wait if wait is not None and 0 <= wait < 1e6 else None)
+    except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
+        raise HubError('No connection to Hugging Face. Check your internet connection and try again.', retry=True)
+
+
+def _json(url, token=None, tries=4, *, links=None):
+    for attempt in range(tries):
+        try:
+            try:
+                with _get(url, token) as r:
+                    value = json.load(r)
+                    if links is not None:
+                        links.append(r.headers.get('Link', ''))
+                    return value
+            except ValueError:   # not JSON: the sign-in page of a Wi-Fi network, or an answer that was cut off
+                raise HubError('Hugging Face sent an answer that could not be read. Try again.')
+            except (OSError, http.client.HTTPException):   # the connection dropped while the answer was arriving
+                raise HubError('No connection to Hugging Face. Check your internet connection and try again.', retry=True)
+        except HubError as e:
+            wait = min(30, 2 ** attempt) + random.random() if e.wait is None else e.wait
+            if not e.retry or attempt == tries - 1 or wait > 30:   # asked to wait longer than that: asking again sooner only adds to it
+                if e.status == 429:
+                    delay = 'Wait %.0f seconds before retrying.' % e.wait if e.wait else 'Try again later.'
+                    raise HubError('Hugging Face is limiting requests. ' + delay, status=429, wait=e.wait)
+                raise
+            time.sleep(wait)
+
+
+# ---------- catalog ----------
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def _next_cursor(link):
+    # Rebuild requests from our query and the opaque cursor. Never forward credentials to a supplied URL.
+    for address, rel in re.findall(r'<([^>]+)>\s*;\s*rel="?([a-z]+)', link):
+        if rel != 'next':
+            continue
+        try:
+            url = urllib.parse.urlsplit(address)
+            if url.netloc != 'huggingface.co' or url.scheme != 'https' or url.path != '/api/models':
+                continue
+            cursor = urllib.parse.parse_qs(url.query).get('cursor', [''])[0]
+            if 0 < len(cursor) <= 4096:
+                return cursor
+        except ValueError:
+            continue
+    return None
+
+
+# Asked for by name: the hub's list answer only carries parameter counts ("safetensors") when they are requested this way,
+# and it never carries file sizes. Observed 2026-12-15; see .engineering/coordination/SUP-01/HANDOFF.md.
+EXPAND = ('downloads', 'gated', 'lastModified', 'library_name', 'likes', 'pipeline_tag', 'safetensors', 'siblings', 'tags')
+
+
+def _weight_metadata(d):
+    """Format, size of the weights in bytes, and the most they can be. Either number is None when it is not known.
+    Runtime allocations and context are additional."""
+    siblings = d.get('siblings')
+    files = {f['rfilename']: f.get('size') for f in siblings
+             if isinstance(f, dict) and isinstance(f.get('rfilename'), str)} if isinstance(siblings, list) else {}
+    tensors = [size for name, size in files.items() if name.endswith('.safetensors') and '/' not in name]
+    safe = d.get('safetensors')
+    if tensors and all(type(n) is int and 0 < n < 2**53 for n in tensors):
+        return 'Safetensors', sum(tensors), sum(tensors)
+    if isinstance(safe, dict):
+        params = safe.get('parameters')
+        widths = {'F64':8, 'F32':4, 'F16':2, 'BF16':2, 'I64':8, 'U64':8, 'I32':4,
+                  'U32':4, 'I16':2, 'U16':2, 'I8':1, 'U8':1, 'BOOL':1}
+        if isinstance(params, dict) and params and all(k in widths and type(n) is int and 0 < n < 2**53 for k,n in params.items()):
+            # Float counts are stored as counted. Integer counts belong to compressed weights, and the hub counts those in two ways
+            # (stored numbers for some models, original weights for others: observed 15 GB on disk against 101 GB by this sum),
+            # so with integers the sum is only the most the weights can be.
+            most = sum(widths[k]*n for k,n in params.items())
+            return 'Safetensors', most if all(k in ('F64', 'F32', 'F16', 'BF16') for k in params) else None, most
+    if tensors or isinstance(safe, dict) or any(name.endswith('.safetensors') for name in files):
+        return 'Safetensors', None, None
+    if any(name.lower().endswith('.gguf') for name in files):
+        return 'GGUF', None, None
+    return None, None, None
+
+
+def _row(d):
+    """One search result as a plain row, or None for anything that is not a chat model with a usable name."""
+    repo = d.get('id') or d.get('modelId') if isinstance(d, dict) else None
+    # Chat models only: speech, embedding and picture-making models cannot answer messages here
+    if not isinstance(repo, str) or not REPO.fullmatch(repo) or d.get('pipeline_tag') not in ('text-generation', 'image-text-to-text', None): return None
+    tags = d.get('tags') if isinstance(d.get('tags'), list) else []
+    number = lambda v: v if type(v) in (int, float) else None
+    fmt, size, most = _weight_metadata(d)
+    return dict(repo=repo, format=fmt, weightBytes=size, weightCeiling=most, downloads=number(d.get('downloads')), likes=number(d.get('likes')), updated=d.get('lastModified'),
+                pipeline=d.get('pipeline_tag'), gated=d.get('gated'), license=next((t[8:] for t in tags if isinstance(t, str) and t.startswith('license:')), None),
+                library=d.get('library_name'))
+
+
+def search(text='', kind='', sort='downloads', page=0, limit=30, token=None, *, warnings=None):
+    """Searches MLX models on Hugging Face. Returns plain rows; unknown fields stay None.
+    Pages do not overlap. A page shorter than `limit` means the list ended, or no more of it could be fetched."""
+    page, limit = max(0, int(page)), max(1, min(100, int(limit)))
+    q = dict(search=text.strip()[:80], filter='mlx', sort=sort if sort in ('downloads', 'likes', 'lastModified', 'trendingScore') else 'downloads',
+             direction='-1', limit=str(limit), expand=list(EXPAND))
+    if kind in ('text-generation', 'image-text-to-text'): q['pipeline_tag'] = kind
+    base, who = HUB + '/api/models?' + urllib.parse.urlencode(q, doseq=True), hashlib.sha256((token or '').encode()).hexdigest()[:16]
+    rows, seen, want = [], set(), (page + 1) * limit
+    if page >= 64: raise HubError('Refine your search to see more models.')
+    cursor, visited = None, set()
+    for part in range(min(64, 3 * (page + 1))):   # the hub's own pages also hold other kinds of model, so one of ours may need a few of them
+        suffix = '&' + urllib.parse.urlencode({'cursor': cursor}) if cursor else ('&skip=%d' % (part * limit) if part else '')
+        key = (base + suffix, who)
+        if key in visited: break
+        visited.add(key)
+        with _cache_lock:
+            hit = _cache.get(key)
+        if not hit or time.time() - hit[0] >= 600:
+            try:
+                links = []
+                got = _json(key[0], token, links=links)
+                if not isinstance(got, list): raise HubError('Hugging Face sent an answer that could not be read. Try again.')
+            except HubError as error:
+                if len(rows) <= page * limit: raise
+                if warnings is not None: warnings.append(str(error))
+                break
+            hit = (time.time(), [r for r in map(_row, got) if r], len(got), _next_cursor(links[0]))
+            with _cache_lock:
+                for k in list(_cache):
+                    if time.time() - _cache[k][0] >= 600 or len(_cache) >= 64: _cache.pop(k, None)
+                _cache[key] = hit
+        was_cursor, cursor = cursor, hit[3]
+        for r in hit[1]:
+            if r['repo'] not in seen: seen.add(r['repo']); rows.append(dict(r))
+        if len(rows) >= want or (not cursor and (was_cursor or hit[2] < limit)): break
+    return rows[page * limit:want]
+
+
+def details(repo, revision='main', token=None):
+    """Exact revision, files, sizes, hashes, licence and what the app can say about compatibility."""
+    if not REPO.match(repo or ''): raise HubError('That is not a Hugging Face model name (owner/name).')
+    d = _json('%s/api/models/%s/revision/%s?blobs=true' % (HUB, repo, urllib.parse.quote(revision, safe='')), token)
+    if not isinstance(d, dict) or not COMMIT.match(str(d.get('sha') or '')): raise HubError('Hugging Face sent model details that could not be read.')
+    part = lambda v: v if isinstance(v, dict) else {}
+    files = [dict(name=s['rfilename'], size=s['size'] if type(s.get('size')) is int and s['size'] >= 0 else None, sha256=part(s.get('lfs')).get('sha256'), blob=s.get('blobId'))
+             for s in (d.get('siblings') if isinstance(d.get('siblings'), list) else []) if isinstance(s, dict) and isinstance(s.get('rfilename'), str)]
+    card = part(d.get('cardData'))
+    cfg = part(d.get('config'))
+    info = dict(repo=d.get('id', repo), commit=d.get('sha'), gated=d.get('gated') or False, private=d.get('private', False),
+                license=card.get('license'), pipeline=d.get('pipeline_tag'), updated=d.get('lastModified'), downloads=d.get('downloads'),
+                files=files, source='%s/%s/tree/%s' % (HUB, repo, d.get('sha')), model_type=cfg.get('model_type'),
+                custom_code=bool(cfg.get('auto_map')) or any(f['name'].endswith('.py') for f in files))
+    info['download'] = [f for f in files if NEEDED.search(f['name']) and SAFE_FILE.match(f['name']) and not f['name'].startswith('.')]
+    info['size'] = sum(f['size'] or 0 for f in info['download'])
+    return info
+
+
+def readme(repo, commit, token=None, limit=60000):
+    """The model card as plain text, for display only. Never treated as instructions."""
+    if not (REPO.match(repo) and COMMIT.match(commit)): raise HubError('Bad model reference')
+    with _get('%s/%s/resolve/%s/README.md' % (HUB, repo, commit), token) as r:
+        return r.read(limit).decode('utf-8', 'replace')
+
+
+def recommended_repo(rows, memory):
+    """Prefer the first suitable catalog entry. Minimum RAM is guidance, not an execution test."""
+    fits = [r for r in rows if r.get('status') == 'supported' and not r['storage']['shortfall']]
+    for row in fits:
+        if memory >= row.get('min_gb', 0):
+            return row['repo']
+    return fits[0]['repo'] if fits else None
+
+
+def download_space(size, free, have=0):
+    """Fresh download or resume, including the 2 GiB reserve used by the downloader."""
+    required = max(0, size - have) + 2 * 2**30
+    return dict(required=required, shortfall=max(0, required - free))
+
+
+def memory_gb():
+    return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2**30
+
+
+def estimate(info, config=None, context=8192):
+    """Memory needed while answering: all weights stay resident (also for mixture-of-experts models), plus the
+    attention cache for `context` tokens and working space. An estimate, labelled as such in the app."""
+    weights = (info['size'] if type(info.get('size')) in (int, float) and info['size'] > 0 else 0) / 2**30
+    kv = 0.0
+    c = config if isinstance(config, dict) else {}
+    c = c['text_config'] if isinstance(c.get('text_config'), dict) and c['text_config'] else c
+    n = lambda k: c[k] if type(c.get(k)) is int and 0 < c[k] < 10**7 else 0   # a config can say anything; only plain positive numbers count
+    head = n('head_dim') or (n('hidden_size') // n('num_attention_heads') if n('num_attention_heads') else 0)
+    if n('num_hidden_layers') and n('num_key_value_heads') and head:
+        kv = 2 * n('num_hidden_layers') * n('num_key_value_heads') * head * 2 * context / 2**30
+    return round(weights * 1.08 + kv + 1.0, 1)
+
+
+SHARD = re.compile(r'^(.*)-(\d{5})-of-(\d{5})\.safetensors$')
+
+
+def compatibility(info, supported, config=None):
+    """supported: {'lm': set(model_types), 'vlm': set(model_types)} from the bundled runtime.
+    Returns (status, reasons, kind) with status supported | incompatible | unknown. "supported" is only said when the files
+    that would be installed are ones the runtime reads, and their size and config are known."""
+    reasons, doubts = [], []
+    cfg = config if isinstance(config, dict) else {}
+    if info.get('gated'): reasons.append('Needs access approval from its publisher on Hugging Face.')
+    if info.get('custom_code') or cfg.get('auto_map'): reasons.append('Needs program code from the model repository, which DENBOX AI does not run.')
+    mt = cfg.get('model_type') or info.get('model_type')
+    vision = 'vision_config' in cfg
+    kind = 'vision' if vision else 'text'
+    # The runtime reads weights from the top of the model folder only: model*.safetensors for text, any .safetensors for pictures
+    top = [f for f in info.get('download', info['files']) if f['name'].endswith('.safetensors') and '/' not in f['name'] and (vision or f['name'].startswith('model'))]
+    sets = {}
+    for f in top:
+        if f['name'].startswith('model'):
+            m = SHARD.match(f['name'])
+            if m and not 1 <= int(m.group(2)) <= int(m.group(3)):
+                reasons.append('Invalid weight shard number.')
+            sets.setdefault((m.group(1), int(m.group(3))) if m else (f['name'], 0), []).append(f)
+    if not any(f['name'].endswith('.safetensors') for f in info['files']): reasons.append('No safetensors weights (other formats are not loaded).')
+    elif not top: reasons.append('Its safetensors files are not where the built-in runtime looks for model weights.')
+    elif len({f['name'] for f in top}) != len(top): reasons.append('Duplicate weight file names.')
+    elif any(f.get('size') == 0 for f in top): reasons.append('An empty weight file cannot be loaded.')
+    elif len(sets) > 1: reasons.append('Holds more than one set of weights, so which one would be loaded is not clear.')
+    elif any(total and len(found) != total for (_, total), found in sets.items()): reasons.append('Some of its weight files are missing.')
+    if any(f['name'].endswith(('.bin', '.pt', '.pkl', '.pth')) and not any(g['name'].endswith('.safetensors') for g in info['files']) for f in info['files']):
+        reasons.append('Only pickle-based weights, which are unsafe to load.')
+    if not isinstance(mt, str) or not mt.strip(): return ('unknown' if not reasons else 'incompatible'), reasons + ['Model type unknown.'], kind
+    if not supported['lm'] and not supported['vlm']: doubts.append('The built-in runtime did not say which models it can load.')
+    elif vision and mt not in supported['vlm']: reasons.append('Picture models of type %s are not supported by the built-in runtime.' % mt)
+    elif not vision and mt not in supported['lm'] and mt not in supported['vlm']: reasons.append('Model type %s is not supported by the built-in runtime.' % mt)
+    if not isinstance(config, dict): doubts.append('Its config.json could not be read.')
+    if any(f.get('size') is None for f in top): doubts.append('The size of its weights is not published, so the memory it needs is not known.')
+    else:
+        need = estimate(info, config)
+        if need > memory_gb() * 0.8: reasons.append('Needs about %.0f GB while answering; this Mac has %.0f GB.' % (need, memory_gb()))
+    return ('incompatible' if reasons else 'unknown' if doubts else 'supported'), reasons + doubts, kind
+
+
+# ---------- registry ----------
+_reg_lock = threading.Lock()
+
+
+def _key(repo, commit): return repo.replace('/', '__') + '@' + commit[:12]
+
+
+def registry():
+    try: return json.loads(REGISTRY.read_text())
+    except (OSError, ValueError): return {}
+
+
+def _save(reg):
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    tmp = REGISTRY.with_suffix('.tmp'); tmp.write_text(json.dumps(reg, indent=1)); tmp.replace(REGISTRY)
+
+
+def update(key, **fields):
+    with _reg_lock:
+        reg = registry(); reg.setdefault(key, {}).update(fields); _save(reg); return reg[key]
+
+
+def local_entries(omlx_python='oMLX.app/Contents/MacOS/omlx-cluster-python'):
+    """An already-installed checkpoint described by q4.json and an existing oMLX installation: the owner's model.
+    It keeps running through their oMLX exactly as before; it is never downloaded or offered to others."""
+    try:
+        m = json.loads(pathlib.Path('q4.json').read_text()); path = pathlib.Path(m['id'].split('/')[-1])
+    except (OSError, ValueError, KeyError):
+        return {}
+    if not ((path / 'config.json').exists() and pathlib.Path(omlx_python).exists()): return {}
+    cfg = json.loads((path / 'config.json').read_text())
+    size = sum(s.get('size') or 0 for s in m.get('siblings', []))
+    return {'local:' + m['id']: dict(repo=m['id'], commit=m.get('sha'), path=str(path), runtime='omlx', kind='vision' if 'vision_config' in cfg else 'text',
+                                    size=size, state='READY', license=(m.get('cardData') or {}).get('license'), note='Your installed checkpoint, run by oMLX')}
+
+
+def installed():
+    out = dict(local_entries())
+    for k, v in registry().items():
+        if isinstance(v, dict) and v.get('state') in ('READY', 'INSTALLED', 'FAILED', 'LOADING', 'SMOKE TEST') and _folder(v) and _folder(v).is_dir(): out[k] = v
+    return out
+
+
+def active():
+    try: a = json.loads(ACTIVE.read_text())
+    except (OSError, ValueError): a = None
+    have = installed()
+    if a and a.get('key') in have: return dict(have[a['key']], key=a['key'])
+    if a and a.get('runtime') == 'cloud': return a
+    if not a:  # an existing installation keeps answering with the owner's checkpoint until they choose otherwise
+        local = local_entries()
+        if local: k = next(iter(local)); return dict(local[k], key=k)
+    return None
+
+
+def set_active(key=None, cloud=None):
+    """Chooses the model used for new messages. Never switches by itself."""
+    if cloud:
+            _write_active(dict(runtime='cloud', key='cloud:' + cloud['model'], **cloud)); return
+    e = installed().get(key)
+    if not e or e.get('state') != 'READY': raise HubError('That model is not ready.')
+    _write_active(dict(key=key, runtime=e['runtime'], path=e['path'], kind=e['kind'], repo=e['repo'], commit=e.get('commit')))
+
+
+def _write_active(v):
+    tmp = ACTIVE.with_name('.active-model.tmp'); tmp.write_text(json.dumps(v)); tmp.replace(ACTIVE)
+
+
+def recover():
+    """At start: a download cut off by quitting becomes PAUSED, a test cut off becomes INSTALLED (check again)."""
+    with _reg_lock:
+        reg = registry(); changed = False
+        for k, v in reg.items():
+            if v.get('state') in ('DOWNLOADING', 'VERIFYING'): v['state'] = 'PAUSED'; changed = True
+            elif v.get('state') in ('LOADING', 'SMOKE TEST'): v['state'] = 'INSTALLED'; changed = True
+        if changed: _save(reg)
+
+
+KEY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*@[0-9a-f]{12}$')   # what _key() makes: one folder name, never a path
+
+
+def _folder(e):
+    """The folder a registry row names, or None when the row does not name one."""
+    return pathlib.Path(e['path']) if isinstance(e, dict) and isinstance(e.get('path'), str) and e['path'] else None
+
+
+def discard(key):
+    """Forgets a paused, failed or canceled download and frees its partial files. Installed models use remove()."""
+    with _reg_lock:
+        reg = registry(); e = reg.get(key)
+        if not isinstance(e, dict) or e.get('state') not in ('PAUSED', 'FAILED', 'CANCELED') or (_folder(e) and _folder(e).is_dir()):
+            raise HubError('Nothing to discard.')   # an installed model is deleted with remove(), after confirmation
+        reg.pop(key); _save(reg)
+    if KEY.match(key): shutil.rmtree(STAGING / key, ignore_errors=True)
+
+
+# ---------- downloads ----------
+class Download:
+    """One model download. Pause keeps verified files and the partial file; resume continues with an HTTP Range
+    request and re-checks every byte against the published SHA-256. States go to `emit`."""
+
+    def __init__(self, info, emit, token=None):
+        self.info, self.emit, self.token = info, emit, token
+        self.key = _key(info['repo'], info['commit'])
+        self.stage = STAGING / self.key
+        self.final = ROOT / self.key
+        self.stop = threading.Event(); self.reason = None
+        self.done = 0; self.total = info['size']; self.started = time.time(); self.base = 0
+
+    def pause(self, reason='paused'): self.reason = reason; self.stop.set()
+
+    def run(self):
+        try:
+            ROOT.mkdir(mode=0o700, exist_ok=True)
+            self.stage.mkdir(parents=True, exist_ok=True)
+            lockf = open(ROOT / '.lock', 'a')
+        except OSError as e:
+            # The registry may itself be unwritable. Always release the UI slot.
+            return self.emit(dict(key=self.key, state='FAILED', done=self.done, total=self.total,
+                                  message='Could not prepare the model folder: %s.' % (e.strerror or e)))
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lockf.close()
+            return self.emit(dict(key=self.key, state='BUSY', message='Another download is running. Wait for it to finish.'))
+        try:
+            if not COMMIT.match(self.info.get('commit') or ''): raise HubError('No exact revision for this model.')
+            free = shutil.disk_usage(ROOT).free
+            have = sum((self.stage / f['name']).stat().st_size for f in self.info['download'] if (self.stage / f['name']).exists())
+            if download_space(self.total, free, have)['shortfall']:
+                raise HubError('Not enough free disk space: %.1f GB needed, %.1f GB free.' % ((self.total - have) / 2**30 + 2, free / 2**30))
+            update(self.key, repo=self.info['repo'], commit=self.info['commit'], state='DOWNLOADING', size=self.total, license=self.info.get('license'),
+                   runtime='bundled', kind=self.info.get('kind', 'text'),
+                   source=self.info.get('source'), path=str(self.final))
+            self.done = self.base = have
+            for f in self.info['download']:
+                if self.stop.is_set(): break
+                self._file(f)
+            if self.stop.is_set():
+                return self._end('PAUSED' if self.reason == 'paused' else 'CANCELED', 'Paused. Files already received are kept.' if self.reason == 'paused' else 'Canceled.')
+            self.emit(dict(key=self.key, state='VERIFYING', done=self.total, total=self.total))
+            for f in self.info['download']: self._verify(f)
+            if self.stop.is_set():
+                return self._end('PAUSED' if self.reason == 'paused' else 'CANCELED', 'Paused. Files already received are kept.' if self.reason == 'paused' else 'Canceled.')
+            if self.final.exists(): shutil.rmtree(self.final)    # same exact revision only; other models are untouched
+            os.replace(self.stage, self.final)                    # atomic promotion
+            update(self.key, state='INSTALLED', path=str(self.final), installed=time.time(),
+                   files=[dict(name=f['name'], size=f['size'], sha256=f['sha256']) for f in self.info['download']])
+            self._end('INSTALLED', 'Downloaded and verified.')
+        except HubError as e:
+            self._end('FAILED', str(e))
+        except OSError as e:
+            self._end('FAILED', 'Could not write the model files: %s.' % (e.strerror or e))
+        finally:
+            try:
+                if self.stop.is_set() and self.reason == 'canceled': shutil.rmtree(self.stage, ignore_errors=True)
+            finally:
+                fcntl.flock(lockf, fcntl.LOCK_UN); lockf.close()
+
+    def _end(self, state, message):
+        if state in ('FAILED', 'PAUSED', 'CANCELED'):
+            try:
+                update(self.key, state=state, error=message if state == 'FAILED' else None)
+            except OSError as e:
+                state = 'FAILED'
+                message = 'Could not save download status: %s.' % (e.strerror or e)
+        self.emit(dict(key=self.key, state=state, message=message, done=self.done, total=self.total))
+
+    def _file(self, f):
+        target = self.stage / f['name']; target.parent.mkdir(parents=True, exist_ok=True)
+        if f['size'] is None: raise HubError('Hugging Face did not publish the size of %s, so it cannot be checked.' % f['name'])
+        if target.exists() and target.stat().st_size == f['size']: return
+        if target.exists() and target.stat().st_size > f['size']: self.done -= target.stat().st_size; target.unlink()
+        url = '%s/%s/resolve/%s/%s' % (HUB, self.info['repo'], self.info['commit'], urllib.parse.quote(f['name']))
+        for attempt in range(6):
+            if self.stop.is_set(): return
+            start = target.stat().st_size if target.exists() else 0
+            try:
+                with _get(url, self.token, timeout=60, headers={'Range': 'bytes=%d-' % start} if start else None) as r:
+                    if start and r.status != 206: self.done -= start; start = 0   # server ignored the range: start this file again
+                    with open(target, 'r+b' if start else 'wb') as out:
+                        out.seek(start); out.truncate()
+                        while not self.stop.is_set():
+                            chunk = r.read(1 << 20)
+                            if not chunk: break
+                            out.write(chunk); self.done += len(chunk); self._progress()
+                # A connection can close early without any error. Only a stop or the whole file ends this file;
+                # anything less is an interruption like the ones below and continues from the bytes received.
+                if self.stop.is_set() or target.stat().st_size >= f['size']: return
+                if attempt == 5: raise HubError('The connection kept dropping. Your progress is kept; try again later.')
+            except HubError as e:
+                if self.stop.is_set(): return
+                if not e.retry or attempt == 5: raise
+            except (TimeoutError, ConnectionError, ssl.SSLError, urllib.error.URLError, http.client.HTTPException):
+                if self.stop.is_set(): return
+                if attempt == 5: raise HubError('The connection kept dropping. Your progress is kept; try again later.')
+            if self.stop.is_set(): return
+            self.emit(dict(key=self.key, state='DOWNLOADING', note='Connection interrupted, retrying…', done=self.done, total=self.total))
+            if self.stop.wait(min(60, 2 ** attempt) + random.random()): return   # pause or cancel ends the wait at once
+
+    def _progress(self):
+        if time.time() - getattr(self, '_shown', 0.0) < 0.4: return
+        self._shown = time.time(); took = max(0.1, time.time() - self.started); speed = (self.done - self.base) / took
+        self.emit(dict(key=self.key, state='DOWNLOADING', done=self.done, total=self.total, speed=speed,
+                       eta=(self.total - self.done) / speed if speed > 0 else None))
+
+    def _verify(self, f):
+        p = self.stage / f['name']
+        if not (f['sha256'] or f['blob']): raise HubError('Hugging Face did not publish a checksum for %s, so it cannot be checked.' % f['name'])
+        if not p.exists() or f['size'] is None or p.stat().st_size != f['size']:
+            raise HubError('%s is incomplete.' % f['name'])
+        h = hashlib.sha256() if f['sha256'] else hashlib.sha1(b'blob %d\0' % p.stat().st_size)
+        with open(p, 'rb') as r:
+            for chunk in iter(lambda: r.read(1 << 22), b''): h.update(chunk)
+        want = f['sha256'] or f['blob']
+        if h.hexdigest() != want:
+            p.unlink(missing_ok=True)
+            raise HubError('%s does not match the checksum Hugging Face publishes. It was removed; try again.' % f['name'])
+        if f['name'].endswith('.safetensors'): _check_safetensors(p)
+        if f['name'].endswith('.json'):
+            try: json.loads(p.read_text())
+            except ValueError: raise HubError('%s is not valid JSON.' % f['name'])
+
+
+def _check_safetensors(p):
+    """Header sanity: an 8-byte length, a JSON header and tensor offsets inside the file."""
+    size = p.stat().st_size
+    with open(p, 'rb') as r:
+        n = int.from_bytes(r.read(8), 'little')
+        if n <= 0 or n > min(size - 8, 100 * 2**20): raise HubError('%s is not a valid safetensors file.' % p.name)
+        try: header = json.loads(r.read(n))
+        except ValueError: raise HubError('%s has a damaged header.' % p.name)
+    end = max((v['data_offsets'][1] for k, v in header.items() if k != '__metadata__'), default=0)
+    if 8 + n + end != size: raise HubError('%s is truncated or padded.' % p.name)
+
+
+def remove(key):
+    """Deletes one downloaded model after the owner confirmed. Chats are not touched. The owner's oMLX model is never removed here.
+    Returns whether the model in use was removed. Nothing is forgotten unless its files are really gone."""
+    if key.startswith('local:'): raise HubError('Your installed checkpoint is managed outside DENBOX AI and is not deleted here.')
+    reg = registry(); e = reg.get(key)
+    if not isinstance(e, dict): raise HubError('Unknown model.')
+    a = active(); in_use = a.get('key') if a else None
+    if e.get('imported'):   # your own folder: DENBOX only forgets it and never deletes it
+        with _reg_lock:
+            reg = registry(); reg.pop(key, None); _save(reg)
+        if in_use == key: _write_active(dict(runtime='none', key=None))
+        return in_use == key
+    if e.get('state') in ('DOWNLOADING', 'VERIFYING'): raise HubError('This model is still downloading. Cancel the download first.')
+    path = _folder(e)
+    # only ever the folder this key owns: models/<key>. A row that names anything else is not acted on.
+    if not KEY.match(key) or not path or path.resolve() != (ROOT.resolve() / key): raise HubError('Refused: that folder is not in the DENBOX models folder.')
+    same = [k for k, v in reg.items() if k != key and _folder(v) and _folder(v).resolve() == path.resolve()]   # the same folder listed again
+    for target in (path, STAGING / key):
+        if target.is_symlink(): target.unlink()
+        else: shutil.rmtree(target, ignore_errors=True)
+        if target.exists() or target.is_symlink(): raise HubError('Could not delete the model files. Nothing was removed from the list; check the folder and try again.')
+    was_active = in_use == key or in_use in same
+    with _reg_lock:
+        reg = registry()
+        for k in [key] + same: reg.pop(k, None)
+        _save(reg)
+    if was_active: _write_active(dict(runtime='none', key=None))   # no silent switch to another model
+    return was_active
+
+
+def cleanup_partials():
+    """Removes staging folders that no registry entry is paused on. Returns how many bytes were freed."""
+    freed = 0; reg = registry()
+    for d in STAGING.glob('*') if STAGING.exists() else []:
+        row = reg.get(d.name)
+        if (row.get('state') if isinstance(row, dict) else None) not in ('PAUSED', 'DOWNLOADING', 'VERIFYING'):
+            if d.is_symlink() or not d.is_dir(): d.unlink(missing_ok=True); continue
+            freed += sum(f.lstat().st_size for f in d.rglob('*') if f.is_file() and not f.is_symlink()); shutil.rmtree(d, ignore_errors=True)
+    return freed
+
+
+_HERE = pathlib.Path(__file__).resolve().parent   # the app's code folder (the data folder holds links to it)
+_doctor_cache = {}
+
+
+def doctor():
+    """The compatibility doctor (doctor.py), loaded the first time a folder is checked."""
+    if not _doctor_cache: _doctor_cache.update(__import__('runpy').run_path(str(_HERE / 'doctor.py')))
+    return _doctor_cache
+
+
+class DoctorBlocked(HubError):
+    """An import the compatibility doctor refused; carries its full report for the page."""
+    def __init__(self, text, report): super().__init__(text); self.report = report
+
+
+def import_folder(folder, supported):
+    """Uses a model folder already on this Mac without copying or downloading it again (it is linked)."""
+    folder = pathlib.Path(folder).resolve()
+    # The compatibility doctor reads the whole folder first (bounded, nothing run) and reports every problem at once.
+    report = doctor()['inspect'](folder, supported, memory_gb())
+    if report['verdict'] == 'blocked':
+        raise DoctorBlocked(next(f['text'] for f in report['findings'] if f['level'] == 'blocker'), report)
+    cfg = json.loads((folder / 'config.json').read_text())
+    tcfg = {}
+    if (folder / 'tokenizer_config.json').is_file():
+        try: tcfg = json.loads((folder / 'tokenizer_config.json').read_text())
+        except ValueError: pass
+    files = [dict(name=str(p.relative_to(folder)), size=p.stat().st_size, sha256=None, blob=None) for p in folder.rglob('*') if p.is_file()]
+    info = dict(repo='local/' + re.sub(r'[^A-Za-z0-9._-]', '-', folder.name)[:90], files=files, model_type=cfg.get('model_type'),
+                custom_code=bool(cfg.get('auto_map')) or bool(isinstance(tcfg, dict) and tcfg.get('auto_map')), gated=False,
+                size=sum(f['size'] for f in files if f['name'].endswith('.safetensors')))
+    for f in files:
+        if f['name'].endswith('.safetensors'): _check_safetensors(folder / f['name'])
+    status, reasons, kind = compatibility(info, supported, cfg)
+    if status != 'supported': raise HubError(' '.join(reasons))
+    key = 'import:' + hashlib.sha256(str(folder).encode()).hexdigest()[:12]
+    update(key, repo=info['repo'], commit=None, path=str(folder), runtime='bundled', kind=kind, size=info['size'], state='INSTALLED', imported=True)
+    return key

@@ -1,0 +1,70 @@
+<script>
+// The "being made" card for pictures and videos: shown only when the app says rendering has started, animated,
+// shaped like the picture and scaled to the column, kept through a redraw, gone with the answer, still under
+// Reduce Motion, visible in light and dark themes, and named for VoiceOver.
+(async()=>{
+ let pending
+ // The host resends the saved chat list after most actions; the made-up turns (9001+) live only in this page, so keep them.
+ const realReceive=receive;receive=v=>{if(v&&v.rows)v.rows=[...v.rows.filter(r=>r[0]<9001),...rows.filter(r=>r[0]>=9001)];return realReceive(v)}
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ const card=()=>document.querySelector('figure.making'),cv=()=>card()?.querySelector('canvas')
+ const ink=()=>{let c=cv(),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data,n=0,sum=0;for(let i=3;i<d.length;i+=4)if(d[i]>8){n++;sum+=d[i-1]+d[i-2]*3+d[i-3]*7}return {n,sum,total:d.length/4}}
+ // A snapshot or theme change can make the host resend the real chat list, which has no made-up turn; put it back.
+ const again=async(kind='picture',text='Making your picture · FLUX.2 Klein')=>{if(!rows.some(r=>r[0]===9001&&r[2]===null)){pending();receive({status:text,making:kind});await wait(300);card().scrollIntoView({block:'center'});await wait(200)}}
+ const shot=async f=>{chat.style.scrollBehavior='auto';chat.scrollTop=chat.scrollHeight;chat.style.scrollBehavior='';await wait(300);post('snapshot',{file:f});await wait(500);await again()}
+ try{
+  for(let i=0;i<200&&!all.length;i++)await wait(25)
+  await wait(300)
+  // the test window sits behind others, where the card rightly pauses; pretend it is in front, and check the pause later
+  let hide=false;Object.defineProperty(document,'hidden',{configurable:true,get:()=>hide})
+  pending=()=>{rows=[...rows.filter(r=>r[0]!==9001),[9001,'Draw a made-up lighthouse at dusk',null,'[]',9001,1,1,'',null,'[]']];busy=true;draw()}
+  // 1. a status without "making" shows nothing; "making" while nothing is pending shows nothing
+  busy=false;receive({status:'Making your picture · FLUX.2 Klein',making:'picture'});if(card())throw Error('card shown with no answer pending')
+  pending();receive({status:'Rendering files'});if(card())throw Error('card shown before rendering began')
+  // 2. shown right after the pending answer, named, with the status as its caption
+  receive({status:'Making your picture · FLUX.2 Klein',making:'picture'});await wait(150)
+  let c=card();if(!c)throw Error('card not shown')
+  c.scrollIntoView({block:'center'});await wait(200)
+  if(c.previousElementSibling!==stream)throw Error('card is not right after the answer being written')
+  if(c.getAttribute('role')!=='img'||c.getAttribute('aria-label')!=='A picture is being made')throw Error('card not named: '+c.getAttribute('aria-label'))
+  if(cv().getAttribute('aria-hidden')!=='true')throw Error('canvas not hidden from VoiceOver')
+  if(!c.innerText.includes('Making your picture · FLUX.2 Klein'))throw Error('caption missing')
+  if(/\d+ ?%/.test(c.innerText))throw Error('card claims a percentage')
+  // 3. shaped like the picture (896 × 608), scaled to the column and drawn at the screen's pixel density
+  let f=c.querySelector('.makingframe').getBoundingClientRect(),r=f.width/f.height
+  if(Math.abs(r-896/608)>.02)throw Error('shape '+r.toFixed(3))
+  if(f.width<200||f.width>561)throw Error('width '+f.width)
+  if(Math.abs(cv().width-Math.round(f.width)*Math.min(devicePixelRatio,2))>2)throw Error('canvas not at pixel density: '+cv().width+' for '+f.width)
+  // 4. it really moves: two moments differ, and most dots stay inside the feathered edge
+  await wait(200);let a=ink();await wait(700);let b=ink()
+  if(a.n<a.total*.15)throw Error('too little drawn: '+a.n+' of '+a.total)
+  if(a.sum===b.sum)throw Error('the animation does not move (top '+Math.round(c.getBoundingClientRect().top)+' of '+innerHeight+')')
+  let d=cv().getContext('2d').getImageData(0,0,3,3).data;if(d[3]>40)throw Error('corner not feathered: alpha '+d[3])
+  hide=true;document.dispatchEvent(new Event('visibilitychange'));await wait(100);a=ink();await wait(500);b=ink();if(a.sum!==b.sum)throw Error('still drawing while the window is hidden')
+  hide=false;document.dispatchEvent(new Event('visibilitychange'));await wait(500);if(ink().sum===b.sum)throw Error('does not resume when shown again')
+  setPref('theme','Dark');await wait(500);await shot('shot-making-dark')
+  // 5. narrow window: it scales down with the column
+  c=card();let before=c.querySelector('.makingframe').getBoundingClientRect().width;thread.style.maxWidth='300px';await wait(400);let small=c.querySelector('.makingframe').getBoundingClientRect().width
+  if(!(small<before&&small<=300))throw Error('does not scale down: '+small);if(Math.abs(cv().width-Math.round(small)*Math.min(devicePixelRatio,2))>2)throw Error('canvas not resized: '+cv().width)
+  thread.style.maxWidth='';await wait(300)
+  // 6. a later status updates the caption; a redraw while still pending keeps the card
+  receive({status:'Generating motion · LTX 2.3'});if(!card().innerText.includes('Generating motion'))throw Error('caption not updated')
+  draw();await wait(50);if(!card())throw Error('card lost on redraw');if(!card().innerText.includes('Generating motion'))throw Error('caption lost on redraw')
+  // 7. Reduce Motion: drawn once and still
+  prefs.motion='Reduced';applyPrefs();await again();draw();await wait(400);let c0=cv();a=ink();await wait(700);b=ink()
+  if(a.n<a.total*.15)throw Error('Reduce Motion: nothing drawn');if(a.sum!==b.sum)throw Error('Reduce Motion: still moving (reduce class '+document.body.classList.contains('reduce')+', same canvas '+(cv()===c0)+')')
+  prefs.motion='';applyPrefs();draw();await wait(300)
+  // 8. light theme: still visible against the page
+  setPref('theme','Light');await wait(500);a=ink();if(a.n<a.total*.15)throw Error('light: too little drawn');await shot('shot-making-light')
+  // 9. video wording and label
+  receive({status:'Making your video · FLUX.2 Klein, then LTX 2.3',making:'video'});if(card().getAttribute('aria-label')!=='A video is being made')throw Error('video label')
+  if(document.querySelectorAll('figure.making').length!==1)throw Error('more than one card')
+  // 10. the answer arrives: the card goes, and the next pending answer does not inherit it
+  rows=rows.map(r=>r[0]===9001?[9001,r[1],'Here is your lighthouse.','[]',9001,1,1,'',null,'[]']:r);busy=false;draw();await wait(50)
+  if(card())throw Error('card stays after the answer')
+  rows=[...rows,[9002,'Another question',null,'[]',9002,1,1,'',null,'[]']];busy=true;draw();await wait(50)
+  if(card())throw Error('a new pending answer inherited the card')
+  post('test',{result:'PASS making card: only during rendering, after the answer, named, 896×608 shape, scales and redraws at pixel density, moves, pauses while hidden, still under Reduce Motion, light and dark, gone with the answer'})
+ }catch(e){post('test',{result:'FAIL making card: '+e.message})}
+})()
+</script>

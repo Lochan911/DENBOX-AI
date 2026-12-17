@@ -1,0 +1,6 @@
+(version 1)
+; Everything as usual, but no connection leaves this Mac. Local sockets and localhost stay, for the helper and the made-up shop.
+(allow default)
+(deny network-outbound (remote ip))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound (literal "/private/var/run/mDNSResponder"))

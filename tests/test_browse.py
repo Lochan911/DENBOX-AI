@@ -1,0 +1,56 @@
+"""The agent's browser: what it sees, what it must ask, and what it must not do. Uses the real browser program in a window behind the others, and a made-up shop."""
+import json, os, pathlib, re, runpy, socket, subprocess, sys, tempfile, threading, time
+B = runpy.run_path('browse.py'); Trouble, Declined = B['Trouble'], B['Declined']; P = pathlib.Path
+for w in ('Buy now', 'Place order', 'Sign in', 'Log out', 'Delete my account', 'Confirm', 'Post comment', 'I agree', 'Checkout'): assert B['GRAVE'].search(w), w
+for w in ('Show more', 'Next page', 'Search', 'Details', 'Signature plants', 'Payload'): assert not B['GRAVE'].search(w), w
+with tempfile.TemporaryDirectory() as t:
+    log = t + '/log'; P(log).touch(); site = subprocess.Popen([sys.executable, '-I', 'tests/fakesite.py', log], stdout=-1, text=True); port = site.stdout.readline().strip(); U = 'http://127.0.0.1:' + port; O = 'http://localhost:' + port
+    got = lambda: [json.loads(l) for l in P(log).read_text().splitlines()]; visits = lambda path: [g for g in got() if g[2].split('?')[0] == path]
+    events, stop, asked, answers = [], threading.Event(), [], []
+    def ask(**q): asked.append(q); a = answers.pop(0) if answers else (_ for _ in ()).throw(AssertionError('unexpected question: ' + json.dumps(q))); return a() if callable(a) else a
+    w = B['Window'](events.append, t); new = lambda: B['Browse'](w, stop, ask, local=True); b = new(); YES, EVER, NO = (True, False, ''), (True, True, ''), (False, False, 'not now')
+    def no(f, says, kind=Trouble):
+        try: r = f()
+        except Trouble as e: assert says.lower() in str(e).lower() and isinstance(e, kind), str(e); return
+        raise AssertionError('allowed: ' + str(r)[:300])
+    def go(url, *a): answers[:] = a; r = b.act('open_page', dict(address=url))[0]; assert not answers; return r
+    def ref(text, label): m = re.search(r'\[(\d+) [a-z ]+ "%s"' % re.escape(label), text); assert m, (label, text[:1500]); return m[1]
+    def do(name, *a, **k): answers[:] = a; n = len(asked); r = b.act(name, {x: str(y) for x, y in k.items()}); assert not answers, answers; return r[0], asked[n:]
+    try:
+        # addresses
+        strict = B['Browse'](w, stop, ask)
+        for u in ('http://example.com', 'file:///etc/hosts', 'https://127.0.0.1/', 'https://localhost/', 'https://10.0.0.1/', 'javascript:alert(1)', 'https://a:b@example.com/', U): no(lambda: strict.act('open_page', dict(address=u)), '')
+        no(lambda: B['Browse'](w, stop, ask, public=lambda h: B['WEB']['public'](h, lambda *a, **k: [(0, 0, 0, '', ('192.168.0.9', 443))])).act('open_page', dict(address='https://inside.example.com')), 'private'); no(lambda: b.act('read_page', {}), 'no page'); assert not asked
+        # a site is asked about once, and a refusal stays refused
+        answers[:] = [NO]; no(lambda: b.act('open_page', dict(address=U)), 'not now', Declined); no(lambda: b.act('open_page', dict(address=U)), 'already'); assert len(asked) == 1 and not got(); b = new()
+        r = go(U, YES); assert 'Open Tuesday' in r and '[' in r and 'Part 1 of 1' in r and 'HIDDEN' not in r and 'frame text' not in r and 'localhost' in r, r
+        # links inside the site need no question; other sites, private addresses and grave links do or are refused
+        p, q = do('click', number=ref(r, 'All pots')); assert 'Tall green pot' in p and '31 EUR' in p and not q, p
+        r, q = do('go_back'); assert 'Fern' in r; answers[:] = [NO]; no(lambda: b.act('click', dict(number=ref(r, 'Partner shop'))), 'declined', Declined); no(lambda: b.act('click', dict(number=ref(r, 'Router'))), ''); answers[:] = [NO]; no(lambda: b.act('click', dict(number=ref(r, 'My old data'))), 'declined', Declined); assert not visits('/other') and not visits('/account/delete')
+        j, q = do('click', number=ref(r, 'Surprise')); assert 'tried to go to localhost' in j and not visits('/steal') and not q, j
+        r = go(U); n, _ = do('click', number=ref(r, 'New things')); assert 'brass mister' in n, n
+        r = go(U); f, _ = do('click', number=ref(r, 'Price list')); time.sleep(.6); f += do('read_page')[0]; assert P(t, 'prices.csv').read_bytes() == b'a,b\n' and 'Saved the file' in f and subprocess.run(['xattr', '-p', 'com.apple.quarantine', t + '/prices.csv'], capture_output=True).returncode == 0, f
+        # long pages
+        r = go(U + '/long'); assert 'Part 1 of' in r and 'Line 0 ' in r and 'Line 499' not in r; m = re.search(r'Part 1 of (\d+)', r)[1]; assert 'Line 499' in do('read_page', part=m)[0] and len(r) < 8600
+        # typing asks, sending a form shows what is sent
+        r = go(U); r, q = do('type_text', YES, number=ref(r, 'Search'), text='cactus'); assert q[0]['sent'] == 'cactus' and '"Search" = "cactus"' in r and not visits('/search'); r, q = do('press_enter', YES, number=ref(r, 'Search')); assert 'Search: cactus' in q[0]['sent'] and q[0]['always'] is None and 'cactus mix, 4 EUR' in r, (r, q)
+        r = go(U + '/pots'); answers[:] = [NO]; no(lambda: b.act('click', dict(number=ref(r, 'Order now'))), 'declined', Declined); r, q = do('type_text', EVER, number=ref(r, 'Name'), text='Mo'); assert q[0]['always']; r, q = do('type_text', number=ref(r, 'Pot'), text='Red pot'); assert not q and '= "Red pot"' in r; no(lambda: b.act('type_text', dict(number=ref(r, 'Pot'), text='Gold pot')), 'no such choice')
+        r, q = do('click', EVER, number=ref(r, 'Show details')); assert 'frost proof' in r and q[0]['always']; r, q = do('click', YES, number=ref(r, 'Order now')); assert q[0]['always'] is None and 'Pot: Red pot' in q[0]['sent'] and 'Name: Mo' in q[0]['sent'] and '5150' in r and visits('/order')[0][3] == 'pot=Red+pot&who=Mo', (q, r)
+        # secrets, CAPTCHAs and files are the owner's
+        r = go(U + '/login'); assert 'CAPTCHA' in r and 'private: only the owner' in r
+        for f in ('Password', 'Card'): no(lambda: b.act('type_text', dict(number=ref(r, f), text='x')), 'Only the owner')
+        # a button that changes its meaning after the question is not pressed; page messages are answered no
+        # a page that cuts or changes what was typed is not a success
+        b.free.clear(); r = go(U + '/amount')
+        for typed in ('1000', '-5'): do('type_text', YES, number=ref(r, 'Amount'), text=typed); assert b.gate.receipt['state'] == 'failed', (typed, b.gate.receipt)
+        do('type_text', YES, number=ref(r, 'Plain'), text='-5.00  EUR'); assert b.gate.receipt['state'] == 'verified', b.gate.receipt
+        r = go(U + '/swap?1200'); n = ref(r, 'Show more'); b.free.clear(); answers[:] = [lambda: (time.sleep(1.5), YES)[1]]; no(lambda: b.act('click', dict(number=n)), 'changed'); assert not visits('/pressed')
+        r, q = do('read_page'); no(lambda: b.act('click', dict(number=ref(r, 'Your photo'))), 'Only the owner'); r, q = do('click', YES, number=ref(r, 'Ask me')); assert 'Really erase?' in r and 'Cancel' in r and 'Page: no' in r, r; no(lambda: b.act('click', dict(number='9999')), 'no control')
+        # the owner may go anywhere by hand; the agent must ask before reading it
+        w.ask('test', stop, url=O + '/other'); no(lambda: b.act('read_page', {}), 'already declined'); fresh = new(); answers[:] = [NO]; no(lambda: fresh.act('read_page', {}), 'not now', Declined); r = go(U); assert 'Fern' in r
+        x = b.act('look', dict(question='what'))[2]; assert P(x['image']).stat().st_size > 5000; b.busy('working'); b.done(); assert not P(x['image']).exists()
+        # closing and stopping
+        stop.set(); no(lambda: b.act('read_page', {}), 'stopped'); stop.clear(); pid = w.p.pid; w.close(); assert subprocess.run(['ps', '-p', str(pid)], capture_output=True).returncode; b = new(); assert 'Fern' in go(U, YES); w.p.kill(); time.sleep(.3); b = new(); assert 'Fern' in go(U, YES); assert not visits('/steal')
+    finally: w.close(); site.terminate()
+app = P('browser/DENBOX Browser.app'); assert subprocess.run(['codesign', '--verify', '--strict', app], capture_output=True).returncode == 0 and (app / 'Contents/Resources/page.js').read_bytes() == P('browser/page.js').read_bytes()
+print('PASS browser: sites, links, forms, secrets, changed buttons, downloads, hidden text, private addresses and stopping')

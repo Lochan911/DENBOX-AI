@@ -1,0 +1,52 @@
+<script>
+const part=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=180000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(200)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,500)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const button=(root,t)=>[...root.querySelectorAll('button')].find(b=>b.textContent.trim().startsWith(t))
+async function picture(word,color){let c=document.createElement('canvas');c.width=900;c.height=420;let g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,900,420);g.fillStyle=color;g.beginPath();g.arc(200,210,140,0,7);g.fill();g.fillStyle='#000';g.font='bold 84px Helvetica';g.fillText(word,400,240);return new File([await new Promise(r=>c.toBlob(r,'image/png'))],'sign.png',{type:'image/png'})}
+const prog=()=>Object.values(hubProgress)[0]||{}
+async function ask(text,files){if(files)addFiles(files),await until(()=>staged.length===files.length,'staged',60000);fill(text);await until(()=>!go.disabled,'send ready',60000);let n=rows.length;go.click();await until(()=>rows.length>n&&!busy&&rows.at(-1)[2],'answer',600000);return rows.at(-1)[2]}
+async function first(){
+ await until(()=>modal.open&&modal.textContent.includes('Get started'),'get started',20000)
+ await until(()=>button(modal,'Download and set up'),'recommendation',60000)
+ check('a new customer is asked how to get a model',['Recommended local AI','Browse AI models','Use cloud AI'].every(w=>modal.textContent.includes(w)),modal.textContent.slice(0,300))
+ check('the recommendation states download size and memory as an estimate',/download [\d.]+ GB · about [\d.]+ GB memory while answering \(estimate\)/.test(modal.textContent),modal.textContent.slice(0,400))
+ check('the status line says no model is chosen',statusText.textContent.includes('No AI model chosen'),statusText.textContent)
+ await snap('fresh-get-started')
+ button(modal,'Download and set up').click()
+ await until(()=>prog().state==='DOWNLOADING'&&prog().done>150*2**20,'download progress',600000)
+ check('real download progress is shown in bytes and percent',/Downloading [\d.]+ GB of [\d.]+ GB \(\d+%\)/.test(pane.textContent),pane.textContent.slice(0,300))
+ await snap('fresh-downloading')
+ let before=prog().done;button(pane,'Pause').click();await until(()=>prog().state==='PAUSED','paused',60000)
+ check('pause keeps what was received',prog().done>=before,prog().done)
+ settings('Model');await until(()=>button(pane,'Resume'),'resume button',30000);button(pane,'Resume').click()
+ await until(()=>prog().state==='DOWNLOADING','resumed',60000)
+ check('resume continues where it stopped (HTTP range)',prog().done>=before-2**20,[before,prog().done])
+ await until(()=>['READY','FAILED'].includes(prog().state),'downloaded, verified and tested',3000000)
+ check('the model passed its checksum and a real test answer before being called ready',prog().state==='READY'&&prog().check?.ok,JSON.stringify(prog()))
+ settings('Model');await until(()=>button(pane,'Use this model'),'use button',60000);await snap('fresh-models');button(pane,'Use this model').click()
+ await until(()=>hubState?.active,'active',30000);modal.close()
+ check('the status line names the local model',statusText.textContent.includes(hubState.active.repo.split('/').pop())&&statusText.textContent.includes('On this Mac'),statusText.textContent)
+ let a=await ask('Reply with exactly the word: lighthouse')
+ check('a real answer from the downloaded model',/lighthouse/i.test(a),a)
+ let v=await ask('What word is written in the attached picture? Reply with just the word.',[await picture('MAPLE','#2a7')])
+ check('the picture model reads the attached picture',/maple/i.test(v),v)
+ let bad=null;try{await hubAsk('token',{token:'hf_'+'x'.repeat(34)})}catch(e){bad=e.message}
+ check('a wrong Hugging Face token is refused and not saved',bad&&/token/i.test(bad)&&!(await hubAsk('list')).token,bad)
+ let det=await hubAsk('details',{repo:'mlx-community/Meta-Llama-3.1-405B-Instruct-4bit'}).catch(e=>({status:'error',reasons:[e.message]}))
+ check('a model too big for this Mac is shown as not usable, with the reason',det.status!=='supported'&&det.reasons.join(' ').length>5,det.reasons)
+ await snap('fresh-answered')
+}
+async function second(){
+ await until(()=>all.length,'load',20000);await until(()=>hubState,'models',20000)
+ check('after reopening, the chosen model is kept',hubState.active?.runtime==='bundled',JSON.stringify(hubState.active))
+ check('no setup screen again',!modal.open)
+ let a=await ask('Reply with exactly the word: offline')
+ check('answers with the network blocked',/offline/i.test(a),a)
+ let e=null;try{await hubAsk('search',{text:'qwen'})}catch(x){e=x.message}
+ check('catalog search reports the missing connection instead of failing silently',e&&/connection/i.test(e),e)
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+}
+setTimeout(async()=>{try{await ({first,second})[part]()}catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,120))}post('test',{result:JSON.stringify(log)})},900)
+</script>

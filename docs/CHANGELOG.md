@@ -1,0 +1,60 @@
+# Changelog
+## 0.16.0 (development, not signed for distribution, not installed) — 2026-12-16
+- Safer diagnostic reports: Hugging Face and other access tokens, passwords written in settings or addresses, e-mail addresses and personal folder names are removed from the event log and from saved diagnostic reports, including from entries written by earlier versions.
+- Check a model folder: Preferences → Models → "Check a model folder…" reads any model folder (MLX, safetensors, GGUF) without running anything and lists every problem at once (missing shards, tokenizer or picture processor, unknown architecture, damaged files, code it asks for, too little memory), each with what to do. Using a folder that cannot work now shows that report instead of one line. Python files that nothing asks for no longer block an import; they are still never run.
+- Remove data from this Mac: Preferences → Privacy lets you choose chats, downloaded models, logs or earlier restores and moves them to the Trash, where you can get them back. Uninstalling the app (dragging it to the Trash) keeps your data; docs/INSTALL.md explains both.
+- **Back up and restore.** Preferences → General has "Back up chats, files and cases…", which saves one .zip with your chats, notes and settings, files made in chats, legal cases and knowledge documents, plus a list of every file with its checksum. AI models (large; download again) and passwords and tokens (they stay in the Keychain) are not included. "Restore from a backup…" checks every file against that list, shows what the backup holds and asks before anything happens. DENBOX AI then closes and opens again with the backup. Nothing is deleted: the data in use is moved to Backups/before-restore-<time> in the data folder. Damaged, altered or unsafe backups are refused with nothing changed, and a backup that was checked but not confirmed is never applied.
+- **Watch your picture being made.** While DENBOX AI is really making a picture or video, the answer shows a moving card in the picture's shape: a field of fine dots with slow bands of light passing over it and a faint shimmer of colour, fading softly at the edges. Above it, what is happening ("Making your picture · FLUX.2 Klein", then "Generating motion · LTX 2.3" for videos). It shows no percentage, because none is known. It scales with the window, works in light and dark themes, stays still with Reduce Motion, pauses when the window is hidden or the card is scrolled away, and disappears when the answer arrives.
+- **Keyboard focus is always visible.** Text boxes for notes, prompts and scheduled tasks, and the date of a scheduled task, now show the focus ring when you reach them with Tab, like every other control.
+- **Better with VoiceOver.** Notices such as "Chat moved to Trash" or "Backup saved" are now read out. The command list's search field, the name and address boxes and the Hugging Face token field now have names; every other control in 35 screens already had one.
+## 0.15.0 (development, not signed for distribution; installed on the owner's Mac 2026-12-16) — 2026-12-16
+- **Support button comes alive.** The sidebar's support button now takes turns, every 12 seconds: a golden beer whose foam erupts out of the glass and runs down its sides ("Buy me a beer"), a bitten chocolate-chip cookie that rolls in and drops crumbs ("Share me some cookies"), and a cup of hot coffee with rising steam ("Buy me a hot coffee"). Each opens the same support page, titled after the state clicked; nothing opens it by itself. With Motion set to Reduced, or macOS Reduce Motion, it stays a still beer. The nine crypto options, their checked QR codes and Bitcoin as the default are unchanged.
+- **Tests brought up to date** with deliberate wording and layout changes of 0.11–0.14 (temporary chat notice, Preferences search box, agent busy notice); the chats test also records anything that opens the support page.
+## 0.14.0 (development, not signed for distribution, not installed) — 2026-12-15
+- **Compare models.** In an answer's menu, **Answer again with another model…** asks another model on this Mac for a new version of that answer. The model chosen in Preferences stays as it is. The version pager names the model that wrote each version, and **Side by side** shows all versions together with tokens, speed and load time. **Use this version** shows the one you pick.
+- **Games and small tools are real pages.** "Make me a snake game I can play" now makes an HTML page with working code that opens beside the chat. Before, it made a page of text about a game, or code in the chat, depending on the model's guess. Text the model writes around the page is left out. The chat model is told the app shows and runs such pages.
+- **Fixed:** after a refused Regenerate, Try again or Answer again with, the message box turned into an edit of the earlier message, so the next message replaced it. Only a genuine edit is given back now.
+## 0.13.0 (development, not signed for distribution, not installed) — 2026-12-15
+- **Assistants.** Set up a helper once: a name, your instructions (up to 4,000 characters), and if you like, documents from Knowledge. Start chats with it from **Assistants** in the sidebar or from the command list (⌘K). Every answer in its chats follows its instructions. With documents, it answers only from them, names the file and page, and says when they do not cover a question.
+- Deleting an assistant keeps its chats and messages as ordinary chats. Copies and branches of its chats keep it.
+- If an assistant's documents are removed from Knowledge, or its saved list is damaged, it says so instead of answering from elsewhere.
+- The "cites no passage" note names each file once.
+- Knowledge adds long documents about 3.5 times faster (a 200-page PDF: 37 s instead of 133 s): one call to the macOS model per passage, and its numbers are read in one step. Search finds the right passage first slightly more often (16 of 18 test questions instead of 15).
+## 0.12.0 (development, not signed for distribution, not installed) — 2026-12-15
+Compared with 0.11.0:
+- **Knowledge: answers from your own documents, with sources.** Preferences → Knowledge: add PDF, Word, PowerPoint, Excel, text, Markdown, CSV and pictures with text. Switch on **Knowledge** below the message box, and answers come only from those files. Every statement carries a number, and a Sources list under the answer names each file and page.
+- Search works on this Mac with the language model built into macOS (no download), by meaning and by words together. When the documents do not cover a question, the answer says so instead of answering from general knowledge.
+- Each answer is checked before you see it: the sources it cites are listed; numbers and quotations the cited passages do not contain are named; a passage number that does not exist is flagged.
+- Files are copied into the DENBOX data folder (your originals are never changed), added in the background with progress and a Stop button, and removed with one click (the copy goes to the Trash).
+- Knowledge is never used with a cloud model, and not inside legal cases (they have their own documents).
+## 0.11.0 (development image, not signed for distribution, not installed) — 2026-12-15
+Compared with 0.10.13:
+- **Agent tasks from the chat box and by voice.** Choose "Mac apps" or "the web" for one message, or say "Computer, …" or "Browser, …" in voice chat. Steps, questions, Pause, Stop and the report are in the chat.
+- **Every step goes through one door** (`gate.py`): a single-use permission, a record on disk before it is sent, and a result read from the window. No third try of a press that nobody can confirm.
+- **New reach in Mac apps:** scrolling, sliders and steppers, controls without a name, text found in the picture of a window, and marked places for what has no name at all. The last two show you the exact place and ask every time.
+- **Emergency stop inside the helper:** after ⌃⌥⌘. the helper itself refuses every further step, even if DENBOX hangs.
+- **A separate check of the result** under each report, from the record and the window. After a refusal it never says that all is done.
+- **Continue this task** for a stopped, failed or interrupted task. It looks at the window again and asks about every step again.
+- **Videos and recordings:** the whole length is searched for scenes; up to 108 pictures instead of 3; speech with times, up to 3 hours instead of 10 minutes; files up to 4 GB; long ones are read in parts. Each answer says what was covered.
+- **Performance page:** Balanced, Maximum performance, Battery saver; live readings of this Mac; speed of the last answers.
+- Fixed: the same button could be pressed many times when an app gave no sign of success.
+- Fixed: speech to text could hang for ever on a long recording. It now has time limits, tries again in short pieces and names what it could not hear.
+- Fixed after an independent review: "press" on a text field acted like Return without its own question; a panel that came up above an approved place could take the press; the second question of one step was not shown; repeating kept steps could block the agent until a restart; receipts said "confirmed" when an app had quit or a field held something else; coverage of several or very long recordings was overstated; a spoken task replaced an unsent draft.
+- The question about a key says which field and window it goes to, and which button Return would press there.
+- After this update macOS asks again for Accessibility and Screen Recording, because the app-control helper is a new version (1.1).
+## 0.10.0 (development, not installed) — 2026-12-14
+- One disk image with everything: a built-in Python 3.12 + MLX runtime (macOS 14+), no other software to install.
+- First launch: Get started with recommended local AI, Browse AI models, or cloud AI (opt-in, own token).
+- Preferences → Models: installed models, recommendations by memory, Hugging Face search and details (model card as
+  text), downloads pinned to a commit with SHA-256 checks, pause/resume/cancel, test answer before use, import a folder.
+- Refuses gated models without approval, repository code, pickle-only weights, unsupported types, too little memory.
+- The owner's Qwen4 checkpoint keeps running through an existing oMLX, unchanged; never offered to others.
+- Health checks follow the chosen model; voice and transcription say when their engine is absent.
+- Disk image with background and icon layout; the build checks the app copied out of the image.
+## 0.9.1 (development, not installed) — 2026-12-14
+- Attachments stage in the draft and are sent with the text only on Send; pictures go to Qwen4 vision; file text is labelled untrusted and can no longer steer which files the app makes.
+- Composer state machine; Send disabled unless ready; duplicate-send guard; Reduce Motion.
+- Preferences → Diagnostics (8 working controls) and Setup & permissions; first-run Setup in the packaged app.
+- Crash and crash-loop detection, AI-engine breaker, watchdog, safe mode, safe repair, redacted local report.
+- Buy me a beer: QR decode-back verification, verified copy, card/Apple Pay and PayPal via owner links (off until supplied).
+- Build: MANIFEST.sha256, Developer ID / notarization path (blocked without credentials).

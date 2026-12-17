@@ -1,0 +1,50 @@
+<script>
+(async()=>{
+ const until=async(test,label)=>{
+  for(let i=0;i<36;i++){if(test())return;await new Promise(r=>setTimeout(r,40))}
+  throw Error(label+' '+field('Model results')?.nextElementSibling?.innerText+' '+rows().length)
+ }
+ const field=name=>modal.querySelector('[aria-label="'+name+'"]')
+ const rows=()=>Array.from(modal.querySelectorAll('.result:not([hidden]) b'),n=>n.textContent)
+ try{
+  await until(()=>all.length,'startup')
+  settings('Model')
+  await until(()=>field('Load more models'),'first page')
+  if(rows()[0]!=='fixture/m0'||rows().length!==30||!field('Model task')||!field('Sort models'))throw Error('initial controls')
+  field('Load more models').click()
+  await until(()=>field('Retry search'),'offline')
+  if(rows().length!==30||!modal.innerText.includes('Offline fixture'))throw Error('lost page')
+  field('Retry search').click()
+  await until(()=>rows().length===33,'next page')
+  if(new Set(rows()).size!==33||field('Load more models')||!document.activeElement.innerText.includes('fixture/m30'))throw Error('duplicate or focus')
+  const choose=(label,value)=>{const f=field(label);if(!f)throw Error('missing '+label);f.value=value;f.onchange()}
+  choose('Model license','mit')
+  if(rows().length!==16)throw Error('license filter')
+  choose('Model access','public')
+  choose('Weight memory','within')
+  if(rows().length!==13||rows().includes('fixture/m3')||rows().includes('fixture/m5')||rows().includes('fixture/m9')||!rows().includes('fixture/m7'))throw Error('combined filters')
+  field('Reset model filters').click()
+  choose('Weight format','GGUF')
+  if(rows().join()!=='fixture/m4')throw Error('format filter')
+  choose('Weight memory','within')
+  if(rows().length||!modal.innerText.includes('No matches'))throw Error('filtered empty state')
+  field('Reset model filters').click()
+  if(rows().length!==33)throw Error('reset')
+  choose('Weight memory','unknown')
+  if(rows().join()!=='fixture/m0,fixture/m4,fixture/m9')throw Error('unknown size '+rows().join())
+  choose('Weight memory','over')
+  if(rows().join()!=='fixture/m5')throw Error('over budget '+rows().join())
+  field('Reset model filters').click()
+  choose('Publisher','fixture')
+  if(rows().length!==33||!modal.innerText.includes('about 1.0 GB of weights')||!modal.innerText.includes('Weight size not published')||!modal.innerText.includes('compressed weights, at most 1.0 GB')||!modal.innerText.includes('not quality or safety'))throw Error('publisher or wording')
+  field('Reset model filters').click()
+  const input=field('Search models')
+  input.value='empty';input.oninput()
+  await until(()=>modal.innerText.includes('No models found.'),'empty')
+  if(rows().length)throw Error('stale results')
+  await showModel('fixture/m0')
+  if(!modal.innerText.includes('Compatibility unverified')||!modal.innerText.includes('Unknown until')||modal.querySelector('button[aria-label^="Download"]'))throw Error('unknown size accepted '+modal.innerText.slice(-150))
+  post('test',{result:'PASS catalog paging'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

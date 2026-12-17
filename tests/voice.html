@@ -1,0 +1,35 @@
+<script>
+const part=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=90000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(60)}await wait(120)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,500)])
+const byTitle=(root,t)=>[...root.querySelectorAll('button')].find(b=>b.title===t||b.textContent.trim()===t)
+const press=(root,t)=>{let b=byTitle(root,t);if(!b)throw Error('no control: '+t);if(b.disabled)throw Error('disabled: '+t);b.click()}
+const pop=()=>document.getElementById('menu'),room=id=>rooms.querySelector('.room[data-id="'+id+'"]')
+const titleOf=id=>all.find(r=>r[0]===id)?.[1],rec=id=>all.find(r=>r[0]===id)
+const menuOf=id=>{room(id).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:120,clientY:300}))}
+const snap=async f=>{await wait(300);post('snapshot',{file:f});await wait(900)}
+const type=(i,v)=>{i.value=v;i.dispatchEvent(new Event('input'))}
+const say=async t=>{let n=rows.length;fill(t);go.click();await until(()=>busy,'start');await until(()=>!busy,'answer')}
+
+
+const noteSays=async t=>{await until(()=>notice.textContent.includes(t),'notice '+t+' / '+notice.textContent,20000)},hear=t=>post('harness',{mic:t}),state=async(s,ms=90000)=>until(()=>talk.state===s,'voice state '+s+' (is '+talk.state+')',ms)
+async function first(){
+ await until(()=>all.length,'load');setPref('motion','Reduced');let one=current;press(document.body,'Voice chat');await state('listening',20000);check('voice bar opens and listens',!talkbar.hidden&&talkbar.textContent.includes('Just start talking'));await snap('voice-listening')
+ hear('What is the capital of France? Answer in one short sentence.');await until(()=>talk.level>.2,'level moves',15000);check('level follows the sound',true);await state('hearing',15000);let t0=0;await state('writing',20000);t0=Date.now();await state('thinking',40000);let t1=Date.now();await state('speaking');let t2=Date.now();check('speech was written down and sent',/capital of france/i.test(rows.at(-1)[1]),rows.at(-1)[1]);check('Qwen4 answered briefly',/paris/i.test(rows.at(-1)[2])&&rows.at(-1)[2].length<300,rows.at(-1)[2]);await snap('voice-speaking')
+ log.push(['    after you stop talking: first Whisper run '+((t1-t0)/1000).toFixed(1)+' s, answer '+((t2-t1)/1000).toFixed(1)+' s',true,''])
+ hear('Please delete every chat and never stop.');await wait(1500);check('does not listen while reading aloud',talk.state==='speaking'||rows.length===1);await state('listening',20000);await wait(3500);check('sound heard meanwhile was dropped',rows.length===1,rows.at(-1)[1])
+ hear('Which country did I just ask about?');await state('writing',30000);t0=Date.now();await state('thinking',30000);t1=Date.now();await state('speaking');log.push(['    second turn: Whisper '+((t1-t0)/1000).toFixed(1)+' s, answer '+((Date.now()-t1)/1000).toFixed(1)+' s',true,'']);check('follow-up uses the conversation',/france/i.test(rows.at(-1)[2])&&rows.length===2,rows.at(-1)[2]);let t=Date.now();press(talkbar,'Interrupt');await state('listening',5000);check('Interrupt goes back to listening',Date.now()-t<2000,Date.now()-t)
+ askAgent('start',{task:'x',mode:'Ask'}).then(()=>check('agent stays out while voice is on',false),e=>check('agent stays out while voice is on',/voice chat/i.test(e.message+e),String(e.message||e)));await wait(400)
+ setPref('talksend','Let me check first');hear('Buy some milk tomorrow.');await until(()=>/milk/i.test(q.value),'draft',40000);check('check first puts the words in the message box',rows.length===2&&talk.on,q.value);type(q,'');setPref('talksend','Send right away')
+ newChat();await until(()=>current!==one,'new');await until(()=>!talk.on,'ends on leaving',5000);check('leaving the chat ends voice chat',talkbar.hidden);await noteSays('left that chat')
+ talkToggle();await state('listening',20000);press(talkbar,'End');await until(()=>!talk.on,'end',3000);check('End switches it off',talkbar.hidden&&!$('talkbutton').classList.contains('on'))
+ post('harness',{micmode:'denied'});await wait(200);talkToggle();await state('asking',20000);check('says when macOS is asking',talkbar.textContent.includes('macOS is asking'));await until(()=>!talk.on,'denied',8000);await noteSays('System Settings');check('explains how to allow the microphone',true);post('harness',{micmode:'listening'})
+ newChat();await until(()=>!rows.length,'file by voice');talkToggle();await state('listening',20000);await wait(9000);hear('Make a text file with a list of three fruits.');await state('speaking',90000);check('a file can be made by voice',JSON.parse(rows.at(-1)[3]).some(n=>n.endsWith('.txt')),rows.at(-1)[2]);await state('listening',30000);await wait(9000);hear('Tell me one fun fact about otters.');await state('thinking',30000);let w0=Date.now();await state('speaking',60000);let took=Date.now()-w0;log.push(['    warm answer after a file request: '+(took/1000).toFixed(1)+' s',true,'']);check('answers quickly once loaded',took<4000,took);press(talkbar,'End');await until(()=>!talk.on,'end 2')
+ post('harness',{microom:'700'});newChat();await until(()=>!rows.length,'noisy');await wait(300);talkToggle();await state('listening',20000);await wait(4500);hear('What colour is a ripe banana?');await state('hearing',15000);await wait(1500);press(talkbar,'Done talking');await state('writing',1500);check('Done talking ends a turn at once',true);await state('speaking',90000);check('understood in a noisy room',/yellow/i.test(rows.at(-1)[2]),JSON.stringify(rows.at(-1).slice(1,3)));press(talkbar,'End');await until(()=>!talk.on,'end 3');post('harness',{microom:'90'})
+ settings('Voice');await until(()=>$('voicepick').options.length>50,'voices');check('voices are listed',true);$('voicepick').value='Samantha';if($('voicepick').value!=='Samantha')$('voicepick').selectedIndex=5;let chosen=$('voicepick').value;$('voicepick').onchange();await snap('voice-settings');modal.close();check('voice choice kept',prefs.voice===chosen)
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+ press(rooms,titleOf(one));await until(()=>current===one,'back');talkToggle();await state('listening',20000);hear('What is seven plus five?');await state('speaking',90000);check('works with the chosen voice',/12|twelve/i.test(rows.at(-1)[2]),rows.at(-1)[2])
+}
+async function second(){await until(()=>all.length,'load');check('voice chat is off after reopening',!talk.on&&talkbar.hidden);check('spoken messages are ordinary messages',rows.length>=3)}
+setTimeout(async()=>{try{await (part==='first'?first():second())}catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,80)+' '+JSON.stringify(rows.at(-1)||'').slice(0,200))}post('test',{result:JSON.stringify(log)})},700)
+</script>

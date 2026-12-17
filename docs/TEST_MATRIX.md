@@ -1,0 +1,91 @@
+# Test matrix (2026-12-14, M4 Max, macOS 27.2.1)
+
+Unit (`./check.command`, all PASS): store, attachments (incl. temporary-chat branch keeps drafts), health (crash/loop detection, breaker, damaged journal line, model hash mismatch, truncated model, damaged q4.json, missing runtime, locked and damaged database, tampered app, safe repair, redacted report), donate (nine QR decode-backs, swapped picture, altered address, link allowlist, presets), plus all earlier suites.
+
+Window suites (throwaway folders, real Qwen4):
+| Suite | Result | Notes |
+|---|---|---|
+| attach | see BUILD_REPORT | composer states, vision, PDF/text, injection-in-file, reopen |
+| health | PASS 22/22 | killed workers ×3, frozen window, restart, recovery, report, crash loop → safe mode |
+| support | PASS 10/10 | BTC default, 9 options, verified QR, copy read-back, card/PayPal off |
+| smoke chats verify more tools voice agent code legal | PASS | rerun after host changes |
+| away | PASS 19/19 | rerun with the screen unlocked (first run failed only because the screen was locked) |
+
+Package: built 0.9.1; signature verifies; MANIFEST integrity OK on a copy and FAIL after a file was changed.
+Not tested: clean Mac / second account; Developer ID signing and notarization (no credentials); real payments (forbidden).
+
+## 0.10.0 public-release work (2026-12-14, same Mac)
+
+Unit (`./check.command`, all PASS, now on the bundled Python 3.12 runtime): adds tests/test_models.py — safetensors
+truncated/padded/garbage, corrupt shard (SHA-256), changed small file (blob id), files without checksum or size refused,
+compatibility reasons (custom code, gated, pickle-only, unknown type, too big), HTTPS/host refusal, '..' and hidden file
+names, active-model choice needs READY, delete refuses outside models/, imported folders forgotten never deleted,
+deleting the active model leaves none chosen, interrupted download → PAUSED → discard, partial cleanup.
+Health tests updated (no runtime → FAIL; no model → WARN; damaged record → FAIL).
+
+| Run | Result | Notes |
+|---|---|---|
+| Fresh customer, development copy (`stage.command fresh`), real 3.1 GB download | 16/17 | The one FAIL was the test's own name pattern ("AIQwen3…"); the status line read "Qwen3-VL-4B-Instruct-4bit · On this Mac" (correct). Pattern fixed; not rerun |
+| Packaged app from the image, driven by hand | PASS | docs/CUSTOMER_INSTALL_TESTS.md |
+| smoke, verify, attach, health, support, tools, agent, code, more, legal, voice (owner's setup, Qwen4 via oMLX, host on the bundled runtime) | PASS | |
+| chats | FAIL, then PASS on rerun | Models page was wider than Preferences (search rows did not wrap); fixed, measured 680/680 px, suite rerun PASS |
+| away | 16/19 | The 3 failures happened because the screen locked during the run; the app reported it could not act. Passed 19/19 earlier when unlocked; not re-verified on 0.10.0 |
+
+## 2026-12-15 · branch claude/sup-01
+`.engineering/tests/regression.py` runs 36 offline suites on synthetic profiles with the network blocked in the window suites. Added on this branch: model removal, long chat list, settings search (with link contrast), attachments in the window, attachment formats and refusals, diagnostics window with a stand-in engine, terminate signal, text contrast. Tools outside the regression: `package/inspect_image.py`, `package/measure_image.py`, `perf.zsh`, the three screen-capture scripts. Stand-in engines are labelled in each test; no suite loads a model.
+- 2026-12-15, later: 39 suites. Added PDF attachments in the window, model file verification with a synthetic model, and permission states with a stand-in helper (simulated, no real permission touched).
+- 2026-12-15, GAP-2: 46 suites. Added Office, HEIC and CSV attachments in the window; opening the store with damaged data; four injected faults in the window (damaged settings, history file not a database, history file cut short, full disk); a keyboard-only pass with real key events. The full disk is injected at the save calls, the disk is never filled. The focus ring is not measured.
+- 2026-12-15, real model: `.engineering/tests/real/realattach.zsh documents` (12 checks) and `media` (16 checks) with the owner's local model and synthetic files. Not part of `regression.py`; needs the model on this Mac. The keyboard test now measures the focus ring with the test window active.
+- 2026-12-15, second batch: 49 suites. Added the copied Files line (unit and window) and long documents. Real model: `realattach.zsh large` (18 checks) and `more` (12 checks); `media` repeated (17 checks).
+- 2026-12-15, third batch: 50 suites (added 40 turns in one chat with the stand-in engine). Outside the regression: `real/realsoak.zsh` (real model, 60 rounds, memory of own processes), `savewin.zsh panels` (29 checks, real save panel shown, Save click simulated) and `savewin.zsh nolog` (3 checks). These open system windows or need the model.
+- 2026-12-15, fourth batch: 51 suites (added the check on requests that point at a file). Real model, outside the regression: `realsoak.zsh 110` (16 checks), `realcrash.zsh` (13 checks, engine killed twice), `realattach.zsh route` (21 checks).
+
+## Computer agent (2026-12-15, branch claude/sup-01)
+| Run | Result | Real or simulated |
+|---|---|---|
+| `tests/test_gate.py` | PASS | app, page, clock and model made up; rules real |
+| `.engineering/tests/trials.py 30` | 330 of 330 | real helper, made-up app, no model |
+| `.engineering/tests/webtrials.py 20` | 160 of 160 | real browser window, made-up shop, no model |
+| `.engineering/tests/gatewin.zsh` | PASS | real window and helper, scripted model, then no model; save panel replaced |
+| `.engineering/tests/chatagent.zsh` | PASS, 48 checks | tasks from the chat box: real window and helper, scripted model; refusals, pause, stop, a killed app, no model |
+| `./stage.command away` with the chat box added, 2026-12-15 | PASS, second run | real Qwen4. First run: one failure, the check counted a question about Finder as one about Terminal; it now names the app |
+| `./stage.command away` | 19 of 19 | real Qwen4, made-up shop and app with planted instructions |
+| `.engineering/tests/offlineaway.zsh` | PASS for Computer mode | real Qwen4, connections leaving this Mac blocked by macOS; Browse cannot run inside the block and is not judged |
+| same suite as `away`, first run | 18 of 19 | "no helper is left running" failed while `webtrials.py` ran at the same time; passed alone |
+
+## 0.14.0 Comparing models and playable pages (2026-12-15, branch claude/sup-01)
+| Run | Result | Real or simulated |
+|---|---|---|
+| `tests/test_compare.py` (in check.command) | PASS: versions, choosing a version, the model for one request in q4run, keeping only the page, the game rule on 10 requests | made-up data, stand-in interpreters |
+| `./stage.command compare` | 19 of 19 on run 3. Run 1 found the refusal turning the message box into an edit (the snake request replaced the earlier answer; the test then waited for an hour); run 2 found the game going to the chat by the model's guess | real Qwen4 and Gemma 3 (owner's folder, read-only), real window |
+| Snake game played in a browser | moved right each tick, turned down on Arrow Down; its title stayed over the board | page written by real Qwen4 |
+| Before the fix, with the owner's words | "Make me a snake game I can play" failed; "…in a browser?" made an 806-byte page of text, no script | real Qwen4, temporary profile |
+
+| Run | Result | Real or simulated |
+|---|---|---|
+| `tests/test_assistants.py` (in check.command) | PASS: saving, refusals, limit of 200, linking, copies and branches, deleting, damaged record, older history, reopening, search limited to an assistant's documents | made-up data; real macOS sentence model |
+| `./stage.command assistants` | 26 of 26 on the last run. Two earlier runs never started their checks: a mistake in the test page (two names already used by the app's page); a screenshot then showed the New assistant button narrowed to an icon, which was fixed and is now measured | real Qwen4 in the real window, made-up files, no network |
+| Cost of instructions | 83 / 312 / 945 prompt tokens and 6.37 / 6.51 / 6.99 s median (none / 1,000 / 4,000 characters), 3 runs each, all answers correct | real Qwen4, fresh process each run |
+
+| Run | Result | Real or simulated |
+|---|---|---|
+| `tests/test_knowledge.py` (in check.command) | PASS: right passage among the 6 given for 18 of 18 questions, first for 15; refusals; stopped add leaves nothing; copied notes removed | real macOS sentence model, made-up files |
+| `./stage.command knowledge` | 29 of 29 on the third run. Run 1: 10 failed (the switch was not saved, so answers ignored the documents; a stopped file's copy stayed); run 2: all passed but an answer showed the check note twice and sources ran into one line; both fixed | real Qwen4 in the real window, made-up files, no network |
+| `regression.py` | 55 of 55. The run before: 51 of 55 (two mine: a colour token and a missing stand-in; one an intermittent agent Stop check, passed twice since, now records the state it saw) | synthetic profiles, stand-in models |
+| Adding a 200-page PDF | 133 s, 399 passages, 12.5 MB database; search 15 ms | made-up PDF, this Mac |
+| The same after one model call per passage (next version) | 37 s; right passage 18 of 18, first 16; `./stage.command knowledge` 29 of 29 | the same |
+
+| Run | Result | Real or simulated |
+|---|---|---|
+| `./stage.command away` | PASS, repeated on the final code | real Qwen4, made-up app and shop; spoken task with computer-made speech |
+| `.engineering/tests/reach.py` | PASS, 10 rounds, on the final code | real helper and permissions of the test program, made-up app |
+| `.engineering/tests/realapps.py` | PASS | real Calculator, Dictionary, Chess; Terminal and Keychain Access refused |
+| `.engineering/tests/realweb.py` | PASS | real example.com and Wikipedia; nothing sent but one search word |
+| `longvideo.zsh` 24 minutes, Balanced | 3 of 3 (0 of 3 with 0.10.13's method) | real Whisper and Qwen4, made-up video |
+| `longvideo.zsh` 70 minutes, Thorough | 3 of 3 after two fixes (2 of 3 before) | the same; about 4 minutes per question |
+| `dexter.zsh 40` | see `.engineering/DEXTER.md` | real models, drawn screens |
+| `./stage.command attach`, `voice` | PASS | real Qwen4 and Whisper; computer-made speech |
+| `regression.py` | 55 of 55 on the final code. The run before: 54 of 55, a test that still expected 15 pages in Preferences | synthetic profiles, stand-in models |
+| Independent review of the diff | 11 findings, all fixed, 10 with an automatic check | by a second model instance with no part in writing the code, read-only |
+
+The check that is missing is for a dialog that comes up between the question about a key and the key itself: the comparison is built in, but no test opens such a dialog.

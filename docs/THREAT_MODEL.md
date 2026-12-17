@@ -1,0 +1,36 @@
+# Threat model (new surfaces only)
+| Threat | Defence |
+|---|---|
+| Changed QR or address redirects tips | Hash + decode-back check; mismatch hides the code; tests swap a picture and edit an address |
+| Edited payment-links.json points to a phishing site | Host allowlist (Stripe/PayPal https only) |
+| Attachment carries instructions | Labelled untrusted data to the model; no tool execution from content |
+| Disguised attachment (wrong extension) | Magic-byte sniffing; refused and blocks Send |
+| Diagnostic report leaks private data | No chat/file content collected; home path and key-like strings redacted; saved locally only |
+| Tampered app bundle | codesign verify + MANIFEST.sha256 check in Diagnostics |
+| Crash loop locks the user out | Crash-loop detection offers safe mode; no automatic retries |
+| Repair destroys data | Repair only moves to `repair-holding`; never deletes |
+
+## Model hub and bundled runtime (0.10.0)
+| Threat | Control |
+|---|---|
+| Malicious model repository runs code | Only safetensors/json/tokenizer files are fetched; `.py` and `auto_map` repositories refused; `trust_remote_code=False`; pickle-only weights refused |
+| Tampered or truncated download | Pinned commit; size + LFS SHA-256 or git blob SHA-1 per file; safetensors header/length check; atomic promotion |
+| Path traversal from API file names | Names must match a strict pattern with no part starting with a dot; deletion only inside `models/` |
+| Token leak | Token in Keychain; Authorization dropped on cross-host redirects (catalog) and redirects refused (cloud); removed from the worker's environment before any child program starts; never in logs, page or diagnostics |
+| Instructions inside model cards | Shown as plain text in a `<pre>`; never given to the model or acted on |
+| Silent switch to cloud or another model | Only an explicit choice changes `active-model.json`; deleting the active model leaves none chosen and says so |
+| Legal case content leaving the Mac | Cloud answers refused inside legal cases |
+| Modifying the signed app | All Python compiled at build time; verified with `codesign --verify --strict --deep` after a real session |
+| Hardened-runtime entitlements too broad | Only `allow-unsigned-executable-memory` (libffi); library validation stays on. Untested until a Developer ID build exists |
+
+## Computer agent, voice start and video (0.11.0)
+| Threat | Control |
+|---|---|
+| Text in a page, app or picture tells the agent what to do | Marked as data for the model; every step that does something still needs the gate's permission; tested with planted instructions and the real model |
+| The agent presses the wrong place in a picture | Asked every time, with the place ringed; the helper checks the window and the surroundings again just before the press and gives up if they changed |
+| The agent repeats a press that cannot be confirmed | At most twice per task, by whatever way |
+| DENBOX hangs while the agent works | The helper holds its own stop and refuses every later step |
+| Someone else's voice, or a loudspeaker, starts a task | It can start one, but nothing is opened, pressed or typed without a click on the screen |
+| A made-up success report | The app's own record limits the verdict; a refused or failed step can never lead to "all done" |
+| A damaged or hostile video or sound file | The decoder may open local files only and has time limits; the files never run anything. The decoder itself is not sandboxed (open) |
+| Pictures of a private video left behind | Kept in one folder that is deleted when the answer ends or is stopped, when the app starts, and before the next video |

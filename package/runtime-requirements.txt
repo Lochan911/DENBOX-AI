@@ -1,0 +1,32 @@
+# DENBOX AI bundled runtime, pinned. Reason for each group in docs/DEPENDENCIES.md.
+# Window and macOS services
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-Vision==13.1
+pyobjc-framework-WebKit==13.1
+# Files: reading attachments and writing documents
+pillow==13.0.0
+pypdf==7.3.1
+defusedxml==0.7.1
+python-docx==1.2.0
+openpyxl==3.1.5
+python-pptx==1.0.2
+reportlab==5.1.3
+xlsxwriter==3.3.6
+# Local AI on Apple silicon
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-lm==0.32.2
+mlx-vlm==0.8.1
+transformers==5.25.1
+tokenizers==0.23.3
+safetensors==0.8.0
+sentencepiece==0.2.3
+tiktoken==0.14.0
+numpy==2.3.5
+jinja2==3.1.6
+# Model catalog and downloads
+huggingface-hub==2.7.0
+# Pinned so the runtime starts on macOS 14 (5.1 needs macOS 15); pulled in by mlx-vlm
+opencv-python==5.0.0.93

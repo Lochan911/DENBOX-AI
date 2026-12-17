@@ -1,0 +1,58 @@
+<script>
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms)),part=REQUEST_HERE
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(40)}}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,900)]),info=t=>post('error',{text:'INFO '+t})
+ const find=(root,t)=>[...root.querySelectorAll('button')].find(b=>b.title===t||b.textContent.trim()===t),press=(root,t)=>{let b=find(root,t);if(!b)throw Error('no button '+t+' in '+root.textContent.slice(0,300));b.click()}
+ const snap=async f=>{await wait(300);post('snapshot',{file:f});await wait(900)},card=()=>document.querySelector('#agentchat .approval'),guard=()=>$('chatguard'),q_=()=>$('q')
+ const type=t=>{q_().value=t;q_().oninput()},send_=()=>$('go').click(),pick=async t=>{$('agentuse').click();await wait(60);press($('menu'),t);await wait(60)}
+ const says=()=>(notice.hidden?'':notice.textContent)+(modal.open?modal.textContent:''),quiet=()=>{notice.hidden=true;if(modal.open)modal.close()}
+ const ended=n=>until(()=>!agentUI.live&&!busy&&agentUI.runs.length>=n,'task end',60000),last=()=>rows.at(-1)
+ const answer=async f=>{let done=0;while(agentUI.live){let w=agentUI.live.waiting;if(w&&w.ask!==done&&card()){done=w.ask;await f(w)}await wait(40)}}
+ const refused=async(name,re,text)=>{await wait(700);check(name,!agentUI.live&&re.test(says()),says());check(name+': the words stay in the box',q_().value===text,q_().value);quiet()}
+ try{
+  await until(()=>all.length,'load',30000);setPref('motion','Reduced');await wait(300)
+  if(part==='first'){
+   // A normal message never starts the agent, whatever it says.
+   type('Open Garden Notes and press Add note');send_();await until(()=>rows.length===1&&!busy,'normal answer');check('a normal message that asks for an app stays a normal message',last()[2]==='A normal answer.'&&!last()[7]&&!agentUI.live&&!agentUI.runs.length)
+   check('nothing is chosen at first',$('agentfor').hidden&&guard().hidden&&$('agentuse').getAttribute('aria-pressed')!=='true')
+   await pick('Task in Mac apps');check('the choice is shown with what it means',!$('agentfor').hidden&&/asks before each app/.test($('agentfor').textContent)&&/app\?$/.test(q_().placeholder),$('agentfor').textContent);type('TIDY the notes');await snap('chat-chosen')
+   press($('agentfor'),'Remove');check('it can be taken back and the words stay',$('agentfor').hidden&&q_().value==='TIDY the notes')
+   await pick('Task in Mac apps');send_();await until(()=>agentUI.live?.turn&&card(),'first question')
+   check('the task is a message in this chat with the question under it',last()[1]==='TIDY the notes'&&last()[7]==='agent'&&card().closest('section').id==='t'+last()[0],JSON.stringify(last()));check('after sending, the next message is a normal one again',$('agentfor').hidden&&q_().value==='')
+   check('engine and Pause are above the box, and the send button is Stop',!guard().hidden&&!!find(guard(),'Pause')&&$('go').title==='Stop'&&!$('go').disabled,guard().textContent+$('go').title);check('the code workspace was not opened',!dev.on&&!agentUI.on)
+   let here=current,titles=[],n=0;post('new');await wait(500);check('another chat does not open during the task',current===here)
+   await answer(async w=>{titles.push(w.title);if(++n===3)await snap('chat-question');press(card(),w.yes)});await ended(1)
+   check('every step was asked about in the chat',titles.length===5,titles.join(' | '));check('the report is the answer to the message',last()[2]==='Finished.'&&guard().hidden&&!document.querySelector('#agentchat'),last()[2])
+   let d=document.querySelector('#t'+last()[0]+' details.agentsteps');check('the number of steps is the real one',/In Mac apps · 5 steps/.test(d.textContent),d.textContent);d.open=true;await until(()=>d.querySelectorAll('.receipt,[class*=came]').length>=4||d.children.length>5,'steps');check('the steps show what was confirmed and what was not',/Confirmed: The field now holds the text/.test(d.textContent)&&/Not confirmed/.test(d.textContent),d.textContent);await snap('chat-report')
+   let sec=$('t'+last()[0]);check('no Regenerate or Edit that would repeat actions unasked',!find(sec,'Regenerate')&&!find(sec,'Edit prompt'));press(sec,'Keep these steps');await until(()=>modal.open,'keep box');modal.querySelector('input').value='October note';press(modal,'Keep');await until(()=>agentUI.repeats.length===1,'kept');await wait(300);if(modal.open)modal.close()
+   $('agentuse').click();await wait(100);check('kept steps are offered in the chat box',!!find($('menu'),'Repeat “October note”, no AI model needed'),$('menu').textContent);closeMenu()
+   // the next normal message
+   type('An unsent draft');talkData({task:{mode:'Computer',text:'TIDY by voice',send:true}});await until(()=>agentUI.live,'spoken task');check('a spoken task does not touch what is typed in the box',q_().value==='An unsent draft'&&$('agentfor').hidden,q_().value);await answer(async()=>press(card(),'Decline'));await until(()=>!agentUI.live&&!busy,'spoken task ended',60000);check('the spoken words became the message',last()[1]==='TIDY by voice',last()[1]);check('the draft is still there afterwards',q_().value==='An unsent draft',q_().value);talkData({task:{mode:'Computer',text:'look first',send:false}});check('a spoken task to check first is added to the draft',q_().value==='An unsent draft look first'&&!agentUI.live&&!$('agentfor').hidden,q_().value);pickAgent('');
+   type('What did you do?');send_();await until(()=>!busy&&last()[1]==='What did you do?'&&last()[2],'normal again');check('the next message is answered as usual',last()[2]==='A normal answer.'&&!last()[7])
+   // use it again, decline
+   press(sec=$('t'+rows.at(-3)[0]),'Use this task again');check('Use again only fills the box',q_().value==='TIDY the notes'&&!$('agentfor').hidden&&!agentUI.live);type('DELETE it all');send_();await until(()=>agentUI.live&&card(),'start 2');let asked=[];await answer(w=>{asked.push(w.title);press(card(),w.title.startsWith('Let')?w.yes:'Decline')});await ended(2);check('a refusal holds in the chat too',asked.length===3&&!asked.some(t=>t.startsWith('Choose')),asked.join(' | '))
+   // pause, continue, stop with the send button
+   await pick('Task in Mac apps');type('LOOP');send_();await until(()=>agentUI.live,'start 3');let go_=answer(w=>{press(card(),w.always||w.yes)})
+   await until(()=>agentUI.live?.guard?.used>=3,'some presses',40000);press(guard(),'Pause');await until(()=>agentUI.live.paused,'paused');await wait(2500);let held=agentUI.live.guard.used;check('Pause is shown in the chat',/^Paused/.test(guard().textContent)&&statusText.textContent==='Paused',guard().textContent+' / '+statusText.textContent);await snap('chat-paused');await wait(1000);check('nothing is done while paused',agentUI.live.guard.used===held)
+   type('Written meanwhile');q_().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await wait(200);check('a message written meanwhile waits',queued?.text==='Written meanwhile',JSON.stringify(queued));if(queued)setQueue(null);type('')
+   press(guard(),'Continue');await until(()=>agentUI.live.guard.used>=held+2,'goes on',40000);let t=performance.now();send_();await until(()=>!agentUI.live&&!busy,'stopped',15000);info('Stop in the chat box to the task shown as ended: '+Math.round(performance.now()-t)+' ms');await go_;check('Stop says what stays',/^You stopped this task\. What it had already done there stays\.$/.test(last()[2]),last()[2]);check('the box is ready again',composerState()==='EMPTY'&&guard().hidden,composerState())
+   // what does not start
+   await agentLoad();let count=agentUI.runs.length;await pick('Task in Mac apps');type('TIDY x');staged=[{id:'a',name:'a.txt',file:'a.txt',kind:'text',label:'x',size:1}];send_();await refused('with an attachment nothing starts',/cannot use attached files/,'TIDY x');staged=[]
+   let home=current;pickAgent('');type('');post('new');await until(()=>current!==home,'new chat');await wait(300)
+   type('SLOW question');send_();await until(()=>busy,'busy');$('agentuse').click();await wait(80);press($('menu'),'Task in Mac apps');await wait(150);check('during an answer the choice is refused with a reason',$('agentfor').hidden&&/current task first/.test(says()),says());await until(()=>!busy,'slow answer');quiet()
+   let direct=async args=>{try{await askAgent('start',{task:'TIDY',mode:'Computer',...args});return 'started'}catch(e){return e.message}}
+   check('a message from another chat starts nothing',/another chat/.test(await direct({room:home})));check('file tasks do not start from a chat',/Only tasks in Mac apps/.test(await direct({room:current,mode:'Agent'})))
+   for(let [what,args,re] of [['a temporary chat',{temp:1},/temporary chat/],['a legal case',{project:'Case: Made-up v. Example'},/legal case/]]){let was=current;post('new',args);await until(()=>current!==was,what);await wait(300);let m=await direct({room:current});check('not in '+what,re.test(m),m)}
+   await agentLoad();check('none of these started a task',!agentUI.live&&agentUI.runs.length===count,agentUI.runs.length+' '+count);post('select',{id:home});await until(()=>current===home,'back')
+  }else if(part==='second'){
+   await pick('Task in Mac apps');type('LOOP until killed');send_();await until(()=>agentUI.live,'start');answer(w=>{press(card(),w.always||w.yes)});await until(()=>agentUI.live?.guard?.used>=2,'presses',40000);await wait(300);info('KILL');await wait(5000)
+  }else{
+   await until(()=>rows.length,'rows');check('after a crash the message says where the task stopped',/^The app closed before this task finished\./.test(last()[2])&&/stays/.test(last()[2]),last()[2]);let d=document.querySelector('#t'+last()[0]+' details.agentsteps');check('and still lists its steps',/interrupted/.test(d?.textContent||''),d?.textContent);if(d){d.open=true;await wait(600)}await snap('chat-interrupted');check('the box is ready',!busy&&!agentUI.live)
+   await pick('Task in Mac apps');type('TIDY');send_();await refused('without a model it says what is missing',/Choose an AI model/,'TIDY');check('no message was left behind',last()[1]!=='TIDY',last()[1]);pickAgent('');type('')
+   let runs=agentUI.runs.length,id=last()[0];post('deleteMessage',{id});await until(()=>last()?.[0]!==id,'deleted');await agentLoad();check('deleting the message removes the task record',agentUI.runs.length===runs-1,runs+' '+agentUI.runs.length)
+  }
+ }catch(e){check('script',false,e.message+' '+(e.stack||'').slice(0,200)+' '+JSON.stringify(agentUI.live||agentUI.runs.at(-1)||'').slice(0,500))}
+ post('test',{result:JSON.stringify(log)})
+})()
+</script>

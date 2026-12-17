@@ -1,0 +1,26 @@
+<script>
+(async()=>{
+ const until=async(test,label)=>{
+  for(let i=0;i<150;i++){if(test())return;await new Promise(r=>setTimeout(r,40))}
+  throw Error(label+' '+statusText.textContent)
+ }
+ const button=name=>thread.querySelector('button[aria-label="'+name+'"]')
+ const seen=new Set();let looks=0
+ const watch=setInterval(()=>{looks++;const m=thread.innerText.match(/\nF(i|il|ile|iles|iles:.*)?(\n|$)/);if(m)seen.add(m[0])},15)
+ try{
+  await until(()=>all.length,'startup')
+  fill('What is the total?');go.click()
+  await until(()=>busy&&thread.innerText.includes('Total is 318.'),'stream')
+  await new Promise(r=>setTimeout(r,2400))
+  post('error',{text:(seen.size?'FAIL':'PASS')+' while writing: '+looks+' looks, copied line seen '+JSON.stringify([...seen])})
+  go.click()
+  await until(()=>!busy&&button('Regenerate'),'stop')
+  post('error',{text:(thread.innerText.includes('Files')?'FAIL':'PASS')+' after Stop: '+JSON.stringify(thread.innerText.slice(-90))})
+  button('Regenerate').click()
+  await until(()=>!busy&&thread.innerText.includes('Second total is 25.'),'retry')
+  post('error',{text:(thread.innerText.includes('Files')?'FAIL':'PASS')+' finished answer: '+JSON.stringify(thread.innerText.slice(-60))})
+  clearInterval(watch);await new Promise(r=>setTimeout(r,200))
+  post('test',{result:seen.size||thread.innerText.includes('Files')?'FAIL files line shown':'PASS files line hidden'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

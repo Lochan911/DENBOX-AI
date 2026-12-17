@@ -1,0 +1,360 @@
+"""Back up and restore the owner's data: chats, notes and settings, files made in chats, legal cases, knowledge documents.
+
+A backup is one .zip file. Its manifest.json lists every file with its size and SHA-256, and the counts of chats and
+messages. AI models are not included (they are large and can be downloaded again); passwords and tokens stay in the
+macOS Keychain and are never written to a backup.
+
+Restoring never deletes anything. A chosen backup is checked completely and unpacked into restore-pending/. Only after the owner confirms, at the next
+start, before the chat database is opened, the data in use is moved to Backups/before-restore-<time>/ and the backup's
+files take its place. Opening the restored history afterwards runs the normal upgrade, so older backups work.
+All paths are relative to the app's data folder (the working directory)."""
+import datetime, hashlib, json, os, pathlib, re, shutil, sqlite3, stat, time, zipfile
+
+FORMAT = 1
+FILES = ('history.db', 'session.json')            # single files at the top of the data folder
+DIRS = ('artifacts', 'cases', 'knowledge')         # folders copied whole
+DATABASES = ('history.db', 'cases/cases.db', 'knowledge/knowledge.db')   # copied with SQLite's backup, never as raw files
+SIDE = ('-wal', '-shm', '-journal')                # SQLite side files: never copied, moved along with their database
+PENDING = pathlib.Path('restore-pending')
+KEPT = pathlib.Path('Backups')
+STORED = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.mp4', '.mov', '.m4a', '.mp3', '.zip', '.gz', '.pdf', '.docx', '.xlsx', '.pptx'}
+PART = re.compile(r'^[^/\\\x00]+$')
+
+
+class BackupError(Exception):
+    """A message for the owner: what is wrong and that nothing was changed."""
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''): h.update(block)
+    return h.hexdigest()
+
+
+def _safe_name(name):
+    """A member name a backup may contain: relative, no '..', inside the known files and folders."""
+    parts = name.split('/')
+    if not name or name.startswith('/') or any(p in ('', '.', '..') or not PART.match(p) for p in parts): return False
+    if name in FILES: return True
+    return len(parts) > 1 and parts[0] in DIRS and not name.endswith(SIDE)
+
+
+def _counts(db_path):
+    """Checks a history database and counts its chats and messages."""
+    try:
+        c = sqlite3.connect('file:%s?mode=ro' % pathlib.Path(db_path).resolve(), uri=True)
+        try:
+            ok = c.execute('pragma quick_check').fetchone()[0]
+            if ok != 'ok': raise BackupError('The chat database in this backup is damaged (%s). Nothing was changed.' % ok[:80])
+            return dict(chats=c.execute('select count(*) from rooms').fetchone()[0], messages=c.execute('select count(*) from turns').fetchone()[0])
+        finally:
+            c.close()
+    except sqlite3.Error as e:
+        raise BackupError('The chat database in this backup cannot be read (%s). Nothing was changed.' % str(e)[:80])
+
+
+def _copy_db(src, dst, live=None):
+    """A consistent copy of a database that may be in use."""
+    s = live or sqlite3.connect('file:%s?mode=ro' % pathlib.Path(src).resolve(), uri=True)
+    d = sqlite3.connect(dst)
+    try:
+        s.backup(d)
+    finally:
+        d.close()
+        if live is None: s.close()
+
+
+def contents():
+    """The files a backup takes from the data folder: (name in the backup, path on disk). Links are never followed."""
+    out = []
+    for f in FILES:
+        p = pathlib.Path(f)
+        if p.is_file() and not p.is_symlink(): out.append((f, p))
+    for d in DIRS:
+        root = pathlib.Path(d)
+        if not root.is_dir() or root.is_symlink(): continue
+        for folder, subdirs, files in os.walk(root):
+            subdirs[:] = sorted(s for s in subdirs if not (pathlib.Path(folder) / s).is_symlink())
+            for f in sorted(files):
+                p = pathlib.Path(folder) / f
+                name = p.as_posix()
+                if p.is_symlink() or not p.is_file() or name.endswith(SIDE) or not _safe_name(name): continue
+                out.append((name, p))
+    return out
+
+
+def make(dest, version, history=None, progress=None):
+    """Writes a backup to dest (a .zip path). `history(path)` writes a consistent copy of the open chat database there;
+    without it the file is copied with SQLite's backup. Returns the summary stored in the manifest."""
+    dest = pathlib.Path(dest)
+    work = pathlib.Path('.backup-work')
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    partial = dest.with_name(dest.name + '.partial')
+    try:
+        items = contents()
+        snap = {}
+        for name in DATABASES:
+            if not any(n == name for n, _ in items): continue
+            copy = work / name.replace('/', '__')
+            if name == 'history.db' and history: history(str(copy))
+            else: _copy_db(name, copy)
+            snap[name] = copy
+        if 'history.db' not in snap: raise BackupError('There is no chat history to back up yet.')
+        summary = dict(format=FORMAT, app='DENBOX AI', version=version, created=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), **_counts(snap['history.db']))
+        files = []
+        with zipfile.ZipFile(partial, 'w', allowZip64=True) as z:
+            for i, (name, path) in enumerate(items):
+                src = snap.get(name, path)
+                method = zipfile.ZIP_STORED if path.suffix.lower() in STORED else zipfile.ZIP_DEFLATED
+                z.write(src, name, compress_type=method)
+                files.append(dict(name=name, size=src.stat().st_size, sha256=_sha(src)))
+                if progress and i % 50 == 0: progress(i, len(items))
+            summary.update(files=files, bytes=sum(f['size'] for f in files))
+            z.writestr('manifest.json', json.dumps(summary, indent=1))
+        os.replace(partial, dest)
+        return summary
+    except OSError as e:
+        raise BackupError('The backup could not be written (%s). Check free space and that the folder is writable.' % (e.strerror or e))
+    finally:
+        partial.unlink(missing_ok=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def inspect(path):
+    """Checks a backup without unpacking it and returns its summary. Raises BackupError with the reason."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile):
+        raise BackupError('This is not a DENBOX AI backup (it is not a readable .zip file). Nothing was changed.')
+    with z:
+        try:
+            info = z.getinfo('manifest.json')
+            if info.file_size > 50_000_000: raise BackupError('The backup list is too large. Nothing was changed.')
+            m = json.loads(z.read(info))
+        except KeyError:
+            raise BackupError('This .zip file is not a DENBOX AI backup (it has no backup list). Nothing was changed.')
+        except (ValueError, zipfile.BadZipFile):
+            raise BackupError('The backup list cannot be read. Nothing was changed.')
+        if not isinstance(m, dict) or m.get('app') != 'DENBOX AI' or not isinstance(m.get('files'), list):
+            raise BackupError('This .zip file is not a DENBOX AI backup. Nothing was changed.')
+        if m.get('format') != FORMAT:
+            raise BackupError('This backup was made by a newer version of DENBOX AI (format %s). Update the app first. Nothing was changed.' % m.get('format'))
+        listed = {}
+        for f in m['files']:
+            if not (isinstance(f, dict) and isinstance(f.get('name'), str) and isinstance(f.get('size'), int) and re.fullmatch(r'[0-9a-f]{64}', str(f.get('sha256')))):
+                raise BackupError('The backup list is damaged. Nothing was changed.')
+            if not _safe_name(f['name']) or f['name'] in listed:
+                raise BackupError('The backup contains a file name that is not allowed (%s). Nothing was changed.' % f['name'][:80])
+            listed[f['name']] = f
+        members = {}
+        for i in z.infolist():
+            if i.filename == 'manifest.json': continue
+            if i.is_dir(): continue
+            if stat.S_ISLNK(i.external_attr >> 16): raise BackupError('The backup contains a link, which is not allowed. Nothing was changed.')
+            members[i.filename] = i
+        if set(members) != set(listed):
+            extra, missing = set(members) - set(listed), set(listed) - set(members)
+            raise BackupError('The backup does not match its list (%s). Nothing was changed.' % ('extra: ' + sorted(extra)[0] if extra else 'missing: ' + sorted(missing)[0])[:120])
+        for name, i in members.items():
+            if i.file_size != listed[name]['size']: raise BackupError('A file in the backup has the wrong size (%s). Nothing was changed.' % name[:80])
+        if 'history.db' not in listed: raise BackupError('The backup has no chat history. Nothing was changed.')
+        total = sum(f['size'] for f in listed.values())
+        free = shutil.disk_usage('.').free
+        if total * 1.1 + 200_000_000 > free:
+            raise BackupError('Not enough free disk space to restore this backup: it needs %.1f GB, %.1f GB are free. Nothing was changed.' % (total * 1.1 / 1e9, free / 1e9))
+        return dict({k: m.get(k) for k in ('version', 'created', 'chats', 'messages')}, files=len(listed), bytes=total)
+
+
+def stage(path):
+    """Checks a backup and unpacks it into restore-pending/, ready for the next start. Returns its summary.
+    On any problem the half-unpacked copy is removed and the data in use is untouched."""
+    summary = inspect(path)
+    incoming = PENDING.with_name(PENDING.name + '.incoming')
+    shutil.rmtree(incoming, ignore_errors=True)
+    try:
+        with zipfile.ZipFile(path) as z:
+            listed = {f['name']: f for f in json.loads(z.read('manifest.json'))['files']}
+            for name, f in listed.items():
+                out = incoming / name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                h, n = hashlib.sha256(), 0
+                with z.open(name) as src, open(out, 'xb') as dst:
+                    for block in iter(lambda: src.read(1 << 20), b''):
+                        n += len(block)
+                        if n > f['size']: raise BackupError('A file in the backup is larger than its list says (%s). Nothing was changed.' % name[:80])
+                        h.update(block); dst.write(block)
+                if n != f['size'] or h.hexdigest() != f['sha256']:
+                    raise BackupError('A file in the backup is damaged: its checksum does not match (%s). Nothing was changed.' % name[:80])
+        found = _counts(incoming / 'history.db')
+        for name in DATABASES[1:]:
+            if (incoming / name).exists():
+                c = sqlite3.connect('file:%s?mode=ro' % (incoming / name).resolve(), uri=True)
+                try:
+                    if c.execute('pragma quick_check').fetchone()[0] != 'ok': raise BackupError('A database in this backup is damaged (%s). Nothing was changed.' % name)
+                except sqlite3.Error:
+                    raise BackupError('A database in this backup cannot be read (%s). Nothing was changed.' % name)
+                finally:
+                    c.close()
+        summary.update(found)
+        (incoming / 'checked.json').write_text(json.dumps(summary))
+        shutil.rmtree(PENDING, ignore_errors=True)       # an earlier staged restore that was never applied
+        os.replace(incoming, PENDING)
+        return summary
+    except zipfile.BadZipFile:
+        raise BackupError('The backup file is damaged and cannot be unpacked. Nothing was changed.')
+    except OSError as e:
+        raise BackupError('The backup could not be unpacked (%s). Nothing was changed.' % (e.strerror or e))
+    finally:
+        shutil.rmtree(incoming, ignore_errors=True)
+
+
+def confirm():
+    """The owner agreed: the checked backup is applied at the next start. Until this, a crash or quit leaves it unused."""
+    os.replace(PENDING / 'checked.json', PENDING / 'ready.json')
+    cancel_removal()                                      # a restore and a removal never wait together
+
+
+def pending():
+    """The summary of a confirmed restore waiting for the next start, or None."""
+    try: return json.loads((PENDING / 'ready.json').read_text())
+    except (OSError, ValueError): return None
+
+
+def discard():
+    shutil.rmtree(PENDING, ignore_errors=True)
+
+
+def _in_use():
+    names = list(FILES) + [f + s for f in ('history.db',) for s in SIDE] + list(DIRS)
+    return [n for n in names if os.path.lexists(n)]
+
+
+def apply_pending():
+    """Runs at start-up, before any database is opened. Moves the data in use aside and puts the staged backup in its
+    place. Returns None when nothing was waiting, else a dict with the summary and where the previous data is kept,
+    or with 'error' when the swap could not be done (then everything is put back as it was)."""
+    summary = pending()
+    if summary is None:
+        discard()                                         # checked but never confirmed: not applied
+        return None
+    stamp = datetime.datetime.now().strftime('%Y-%m-%d %H%M%S')
+    kept = KEPT / ('before-restore-' + stamp)
+    moved, placed = [], []
+    try:
+        kept.mkdir(parents=True)
+        for n in _in_use():
+            target = kept / n
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(n, target); moved.append(n)
+        for n in list(FILES) + list(DIRS):
+            if (PENDING / n).exists():
+                os.replace(PENDING / n, n); placed.append(n)
+        (kept / 'README.txt').write_text('Your DENBOX AI data as it was before restoring the backup made %s.\n'
+                                         'To go back: quit DENBOX AI, move the restored files out of the data folder and move these back.\n' % summary.get('created', '?'))
+    except OSError as e:
+        for n in placed:                                  # put everything back as it was
+            try: os.replace(n, PENDING / n)
+            except OSError: pass
+        for n in moved:
+            try: os.replace(kept / n, n)
+            except OSError: pass
+        return dict(error='The backup could not be put in place (%s). Your data was left as it was; the backup is still waiting.' % (e.strerror or e))
+    shutil.rmtree(PENDING, ignore_errors=True)
+    return dict(summary, kept=str(kept))
+
+
+# ---- Removing data from this Mac (DNA-34-R06): uninstalling the app is not the same as erasing data ----
+# Dragging DENBOX AI to the Trash removes only the app; everything below stays in the data folder until the owner
+# removes it here. Only these fixed names at the top of the data folder are ever touched, only when they are real
+# files or folders (a link, such as an engine linked from elsewhere on this Mac, is never followed or moved), and
+# only into the macOS Trash, from where they can be put back. Keychain items, the app and the safe-mode marker are
+# never touched. The removal runs at the next start, before any database is opened.
+REMOVE = pathlib.Path('remove-pending.json')
+GROUPS = (
+    ('chats', 'Chats, files, legal cases, knowledge and settings',
+     ('history.db', 'history.db-wal', 'history.db-shm', 'history.db-journal', 'history.before-v2.db', 'session.json',
+      'artifacts', 'drafts', 'imports', 'cases', 'knowledge', 'agent-journal')),
+    ('models', 'Downloaded AI models and the model cache', ('models', 'hf-local')),
+    ('logs', 'Logs and diagnostic records',
+     ('app.log', 'app.log.1', 'health.jsonl', 'resources.jsonl', 'speed.json')),
+    ('backups', 'Data set aside by earlier restores', ('Backups',)),
+)
+_GROUP = {g: (label, names) for g, label, names in GROUPS}
+
+
+def _size(path):
+    """Bytes under a real file or folder, without following links."""
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for f in files:
+            p = pathlib.Path(root, f)
+            if not p.is_symlink():
+                try: total += p.stat().st_size
+                except OSError: pass
+    return total
+
+
+def removable():
+    """What each group holds now: real items only, with their size. Links are listed apart, as never touched."""
+    out = []
+    for g, label, names in GROUPS:
+        real = [n for n in names if os.path.lexists(n) and not pathlib.Path(n).is_symlink()]
+        linked = [n for n in names if pathlib.Path(n).is_symlink()]
+        out.append(dict(group=g, label=label, items=real, linked=linked,
+                        bytes=sum(_size(pathlib.Path(n)) for n in real)))
+    return out
+
+
+def schedule_removal(groups):
+    """Records the owner's choice for the next start. Cancels a restore that was waiting, so the two never mix."""
+    groups = list(dict.fromkeys(groups or []))
+    if not groups or any(g not in _GROUP for g in groups):
+        raise ValueError('Choose at least one kind of data to remove.')
+    discard()
+    tmp = REMOVE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(format=FORMAT, groups=groups, at=time.time())))
+    os.replace(tmp, REMOVE)
+
+
+def cancel_removal():
+    REMOVE.unlink(missing_ok=True)
+    REMOVE.with_suffix('.tmp').unlink(missing_ok=True)
+
+
+def apply_removal(trash):
+    """At start, before any database opens: moves the chosen groups' real items with `trash` (the macOS Trash).
+    Returns None when nothing was waiting, else what was moved, what was left because it is a link, and what could not
+    be moved. The request is used once: a failure is reported, not retried at every start."""
+    if not os.path.lexists(REMOVE):
+        return None
+    try:
+        if REMOVE.is_symlink():
+            raise ValueError
+        asked = json.loads(REMOVE.read_text())
+        groups = asked['groups']
+        if asked.get('format') != FORMAT or not isinstance(groups, list) or not groups or any(g not in _GROUP for g in groups):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        cancel_removal()
+        return dict(error='The request to remove data was damaged, so nothing was removed.')
+    moved, linked, failed, size = [], [], [], 0
+    for g in groups:
+        for n in _GROUP[g][1]:
+            p = pathlib.Path(n)
+            if not os.path.lexists(p):
+                continue
+            if p.is_symlink():
+                linked.append(n); continue
+            b = _size(p)
+            try:
+                trash(p); moved.append(n); size += b
+            except Exception:
+                failed.append(n)
+    cancel_removal()
+    return dict(groups=[_GROUP[g][0] for g in groups], moved=moved, linked=linked, failed=failed, bytes=size)

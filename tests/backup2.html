@@ -1,0 +1,14 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=30000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+async function run(){
+ await until(()=>all.length!==undefined,'load')
+ await until(()=>notice.textContent.includes('Restored the backup'),'restored message')
+ check('reopened app says the backup was restored and where the old data is',notice.textContent.includes('before-restore-'),notice.textContent)
+ await until(()=>hubState?.active,'model status',10000)
+ check('the chosen model is unchanged after the restore',modelLabel().startsWith('Qwen4'),modelLabel())
+ post('snapshot',{file:'backup-restored'});await wait(1200)
+}
+run().catch(e=>check('finished',false,e.message)).finally(()=>post('test',{result:JSON.stringify(log)}))
+</script>

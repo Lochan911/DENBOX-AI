@@ -1,0 +1,97 @@
+// Coding agent panel. It only displays and relays: agent.py decides what is allowed and waits for the owner's answers.
+const agentUI={on:false,mode:'Ask',runs:[],live:null,repeats:[],keep:null}
+const AGENT_MODES=[['Ask','search','Ask','Looks only. Answers questions about the project.'],['Plan','list-checks','Plan','Looks only. Returns a plan to review.'],['Edit','file-pen-line','Edit','Shows you every change before writing it.'],['Agent','bot','Agent','Writes changes right away and can undo them. Asks before every command and connected tool.'],['Browse','globe','Browse','Uses a separate browser window, with none of your sign-ins or files. Asks before each new site, typing and buttons.'],['Computer','mouse-pointer-click','Computer','Uses Mac apps you allow. Asks before each app, press and text. Stop any time with ⌃⌥⌘.']]
+const AWAY=['Browse','Computer']
+const askAgent=(op,args={})=>new Promise((ok,no)=>{let id=dev.next++;dev.waiting.set(id,[ok,no]);post('agent',{op,id,args})}),agentTry=async(op,args)=>{try{return await askAgent(op,args)}catch(e){failure(e);return null}}
+function showChat(){if(agentUI.on){agentUI.on=false;dev.chat=true}else dev.chat=!dev.chat;layout()}
+async function agentMode(on=!agentUI.on){if(!dev.on)await codeMode(true);agentUI.on=on;layout();if(on){await agentLoad();$('agenttask').focus()}}
+function agentModes(e){menu(e,AGENT_MODES.map(([m,n,l,about])=>[m===agentUI.mode?'check':n,l,()=>{agentUI.mode=m;agentBar()}]));for(let [i,a] of [...document.querySelectorAll('#menu button')].entries()){el(a,'small',AGENT_MODES[i][3]);a.title=AGENT_MODES[i][3]}$('menu').classList.add('modes')}
+async function agentLoad(){let v=await agentTry('view');if(v)agentTake(v)}
+function agentTake(v){agentUI.runs=v.runs.filter(r=>r.state!=='running');agentUI.live=v.live;agentUI.repeats=v.repeats||[];agentUI.keep=v.keep;drawAgent();chatLive();chatKeep()}
+function agentBar(){
+ let m=AGENT_MODES.find(m=>m[0]===agentUI.mode),b=$('agentmode'),g=$('agentgo'),on=!!agentUI.live;b.replaceChildren();icon(b,m[1]);el(b,'span',m[2]);b.title=m[3];b.disabled=on;g.replaceChildren();icon(g,on?'square':'arrow-up');g.title=on?'Stop task':'Start task';g.setAttribute('aria-label',g.title)
+ $('agenttask').placeholder=agentUI.mode==='Browse'?'What should it do on the web?':agentUI.mode==='Computer'?'What should it do in an app?':'Describe a task for this project…'
+ $('agenthint').textContent=on?(agentUI.live.paused?'Paused':agentUI.live.status):m[3];agentGuard();icons()
+}
+const STEP={list_files:['folder-open','Looked in','Looking in'],read_file:['file-text','Read','Reading'],search:['text-search','Searched for','Searching for'],use_skill:['graduation-cap','Read the skill','Reading the skill'],tools:['plug','Left out','Left out'],edit_file:['file-pen-line','Edited','Editing'],create_file:['file-plus','Created','Creating'],run_command:['square-terminal','Ran','Running'],open_page:['globe','Opened','Opening'],read_page:['file-text','Read the page','Reading the page'],click:['mouse-pointer-click','Pressed a control','Looking at a control'],press:['mouse-pointer-click','Pressed a control','Looking at a control'],type_text:['text-cursor-input','Typed','Typing'],press_enter:['corner-down-left','Sent a form','Sending a form'],go_back:['arrow-left','Went back','Going back'],look:['eye','Looked at the screen:','Looking at the screen:'],list_apps:['app-window','Listed open apps','Listing open apps'],use_app:['app-window','Opened','Opening'],read_app:['file-text','Read the window','Reading the window'],read_menu:['menu','Read the menu','Reading the menu'],choose_menu:['menu','Chose a menu item','Looking at the menu'],press_key:['keyboard','Pressed a key','Pressing a key']}
+const RECEIPT={verified:['badge-check','Confirmed'],unknown:['circle-help','Not confirmed'],failed:['circle-x','Did not work'],canceled:['ban','Not done'],declined:['ban','Declined']}
+function receipt(box,r){let [i,t]=RECEIPT[r.state]||RECEIPT.unknown,a=el(box,'small','','receipt came-'+r.state);icon(a,i);el(a,'span',t+': '+r.evidence)}
+// Which engine is at work, where, and how far into its limits. Only real counts.
+function agentGuard(){guardInto($('agentguard'),agentUI.live);guardInto($('chatguard'),agentUI.live?.turn?agentUI.live:null)}
+function guardInto(box,v){
+ let g=v?.guard;box.hidden=!(v&&AWAY.includes(v.mode));box.replaceChildren();if(box.hidden)return
+ icon(box,v.paused?'circle-pause':'shield-check');el(box,'span',v.paused?'Paused. You can work '+(g?.where?'in '+g.where:'there')+' yourself.':(g?g.engine+(g.where?' · '+g.where:'')+' · '+g.used+' of at most '+g.of+' actions':'No app or site is in use yet'),'grow')
+ btn(box,v.paused?'play':'pause',v.paused?'Continue':'Pause',()=>agentTry('pause',{on:!v.paused}));icons()
+}
+function agentKeep(box){
+ let k=agentUI.keep;btn(box,'bookmark-plus','Keep these steps',()=>{modalStart('Keep these steps?');el(modal,'p','They can then be repeated without an AI model. You are asked about the same things again each time. Text you see here is stored on this Mac.');let l=el(modal,'ol','','keptsteps');for(let s of k.steps)el(l,'li',s);let i=el(modal,'input');i.placeholder='Name';i.maxLength=80;i.setAttribute('aria-label','Name for these steps');let r=el(modal,'div','','row acts');btn(r,'check','Keep',async()=>{let v=await agentTry('keep',{run:k.run,name:i.value});if(v){modal.close();agentTake(v)}}).className='primary';btn(r,'x','Cancel',()=>modal.close());icons();i.focus()})
+}
+function agentRepeats(log){
+ if(!agentUI.repeats.length)return;let d=el(log,'details','','agentsteps repeats');d.open=!agentUI.runs.length;el(d,'summary','Kept steps · '+agentUI.repeats.length)
+ for(let r of agentUI.repeats){let a=el(d,'div','','row');let t=el(a,'div','','grow');el(t,'b',r.name);el(t,'small',r.mode+' · '+r.steps.length+' steps · works without an AI model');btn(a,'play','Repeat',async()=>{let v=await agentTry('repeat',{kept:r.id});if(v)agentTake(v)}).disabled=!!agentUI.live;btn(a,'trash-2','',()=>confirmBox('Delete “'+r.name+'”?','The kept steps are erased.','Delete',async()=>{let v=await agentTry('drop',{kept:r.id});if(v)agentTake(v)}),'Delete kept steps')}
+}
+function diffInto(box,text){for(let l of text.split('\n'))el(box,'div',l||' ',l.startsWith('@@')?'hunk':l[0]==='+'?'add':l[0]==='-'?'del':'')}
+function agentStep(box,s){
+ if(s.said)el(box,'p',s.said,'agentsaid');let [n,did,doing]=s.outside?['plug','Used '+s.outside+':','Using '+s.outside+':']:STEP[s.name]||['circle-help','Asked for '+s.name+':','Asking for '+s.name+':'],a=el(box,'details','','agentstep '+s.state),h=el(a,'summary');icon(h,s.state==='failed'?'circle-alert':s.state==='declined'?'ban':n)
+ if(s.title)el(h,'span',({working:agentUI.live?.waiting?.step===s.n?'Asks: ':'Doing: ',declined:'Declined: ',failed:'Could not finish: '}[s.state]||'')+s.title);else el(h,'span',(s.state==='working'?(agentUI.live?.waiting?.step===s.n?(s.name==='run_command'?'Wants to run':agentUI.live.waiting.kind==='step'?'Asks:':s.outside?'Wants to use '+s.outside+':':'Wants to change'):doing):s.state==='declined'?'Declined:':s.state==='failed'&&s.name!=='run_command'?'Could not finish:':did)+' '+(s.target==='.'?'the project folder':s.target));if(s.state==='done'&&s.name!=='run_command'&&!s.outside)el(h,'small',s.detail)
+ if(s.diff){let d=el(a,'div','','difftext');diffInto(d,s.diff)}else{if(s.sent){el(a,'small','Sent');el(a,'pre',s.sent);el(a,'small','Came back')}if(s.detail)el(a,'pre',s.detail)}if(s.receipt)receipt(s.receipt.state==='verified'?a:box,s.receipt);if(s.name==='run_command'&&s.state==='failed')a.open=true
+}
+function agentFiles(box,saved,run){
+ if(!saved.length)return;let a=el(box,'div','','agentfiles');el(a,'b',saved.length===1?'1 file changed':saved.length+' files changed')
+ for(let [p,existed,undone] of saved)btn(a,undone?'undo-2':existed?'file-pen-line':'file-plus',p+(undone?' · undone':''),()=>openFile(p)).disabled=undone&&!existed
+ if(run&&saved.some(s=>!s[2]))btn(a,'undo-2','Undo these changes',()=>confirmBox('Undo this task’s changes?','Edited files return to how they were before the task. New files go to the Trash. Files you changed since then are left alone. Changes made by commands are not covered.','Undo changes',async()=>{if(unsaved().some(t=>saved.some(s=>s[0]===t.path)))return message('Save or close those files first','OK',()=>{});let v=await agentTry('undo',{run});if(!v)return;agentTake(v);await recheck();refreshAll();message(v.kept.length?'Undone, except files changed since: '+v.kept.join(', '):'Changes undone',v.kept.length?'OK':null,()=>{})}))
+}
+function agentApproval(box,w){
+ let a=el(box,'div','','approval');a.setAttribute('role','group')
+ if(w.kind==='command'){el(a,'b','Run this command?');el(a,'pre',w.command,'cmd');el(a,'small','Runs in the project folder with no network and no access to your other files. Undo does not cover files it changes.')}
+ else if(w.kind==='tool'){el(a,'b','Use '+w.tool+' from '+w.label+'?');if(w.about)el(a,'small','It describes itself as: '+w.about);el(a,'pre',w.sent,'cmd');el(a,'small','This is everything that will be sent to '+w.where+'. Undo does not cover what it does.')}
+ else if(w.kind==='step'){el(a,'b',w.title);if(w.picture){let i=el(a,'img','','aimed');i.src=w.picture;i.alt='Part of the window, with a red ring around the place that would be pressed'}if(w.sent)el(a,'pre',w.sent,'cmd');if(w.note)el(a,'small',w.note);el(a,'small','If you decline without saying what to change, this is not asked again in this task.')}
+ else{el(a,'b',(w.new?'Create ':'Change ')+w.path+'?');let d=el(a,'div','','difftext');diffInto(d,w.diff)}
+ let note=el(a,'input');note.placeholder=w.kind==='step'?'What should change? (optional)':'If you decline, say why (optional)';note.setAttribute('aria-label','Reason for declining')
+ const reply=(ok,always)=>{for(let b of a.querySelectorAll('button'))b.disabled=true;askAgent('decide',{ask:w.ask,ok,always,note:note.value})}
+ let r=el(a,'div','','row');btn(r,'check',w.kind==='command'?'Run once':w.kind==='tool'?'Use once':w.kind==='step'?w.yes:'Apply',()=>reply(true,false)).className='primary';btn(r,'x','Decline',()=>reply(false,false));if(w.kind==='step'?w.always:w.kind!=='edit')btn(a,'repeat',w.kind==='step'?w.always:w.kind==='tool'?'Allow this tool for the rest of this task, whatever it sends':'Allow this exact command for the rest of this task',()=>reply(true,true)).className='always'
+}
+function drawAgent(){
+ let log=$('agentlog'),stick=log.scrollTop+log.clientHeight>=log.scrollHeight-40||!log.children.length;log.replaceChildren();agentBar();agentRepeats(log)
+ if(!agentUI.runs.length&&!agentUI.live){let a=el(log,'div','','welcome');el(a,'h1','Agent');el(a,'p',dev.folder?'Give it a task in this project. The AI model does the work. You choose how much it may do, and every command waits for your approval.':'Open a folder to work on a project. Browse and Computer work without one.');icons();return}
+ for(let r of agentUI.runs){let box=el(log,'section','','agentrun');el(box,'div',r.task,'bubble');if(r.steps.length){let d=el(box,'details','','agentsteps');el(d,'summary',r.mode+' · '+r.steps.length+(r.steps.length===1?' step':' steps')+({stopped:' · stopped',failed:' · failed',interrupted:' · interrupted'}[r.state]||''));for(let s of r.steps)agentStep(d,s)}renderText(el(box,'div','','assistant'),r.answer);agentFiles(box,r.saved,r.id);let t=el(box,'div','','tools');if(agentUI.keep?.run===r.id)agentKeep(t);btn(t,'copy','',()=>post('copy',{text:r.answer}),'Copy result');btn(t,'redo-2','',()=>{$('agenttask').value=r.task;$('agenttask').focus()},'Use this task again');btn(t,'trash-2','',()=>confirmBox('Remove this task from the list?','Its record and its undo copies are erased. Your project files stay as they are.','Remove',async()=>{let v=await agentTry('forget',{run:r.id});if(v)agentTake(v)}),'Remove from list')}
+ if(agentUI.live)el(log,'section','','agentrun').id='agentlive';drawLive();icons();if(stick)log.scrollTop=log.scrollHeight
+}
+function drawLive(){agentGuard();liveInto($('agentlive'),$('agentlog'));chatLive();agentBar()}
+function liveInto(box,log){
+ let v=agentUI.live;if(!box||!v)return;let stick=log.scrollTop+log.clientHeight>=log.scrollHeight-60,note=box.querySelector('.approval input');if(note&&v.waiting&&+box.dataset.asked===v.waiting.ask)return
+ box.dataset.asked=v.waiting?.ask||0;box.replaceChildren();let mine=box.id==='agentchat';if(v.task&&!mine)el(box,'div',v.task,'bubble');if(v.folder&&v.folder!==dev.folder?.path)el(box,'p','Working in '+v.folder,'muted');for(let s of v.steps)agentStep(box,s);if(v.stream&&!v.waiting)el(box,'p',v.stream,'agentsaid');if(v.waiting)agentApproval(box,v.waiting);else el(box,'p',v.paused?'Paused':v.status+'…','muted');icons();if(stick||v.waiting)log.scrollTop=log.scrollHeight
+}
+// ---- a task that is started in a chat: one message only, chosen by the owner each time
+let agentFor=''
+const AGENT_FOR={Computer:['app-window','Task for the agent in Mac apps','What should it do in an app?','It asks before each app, press and text.'],Browse:['globe','Task for the agent on the web','What should it do on the web?','It uses its own browser window and asks before each new site, typing and buttons.']},CHAT_HINT=$('q').placeholder
+function pickAgent(mode){
+ if(mode&&busy)return message('Finish or stop the current task first');if(mode&&editing)return message('Finish or cancel the edit first')
+ if(mode)pickSkill('');agentFor=mode;let a=$('agentfor');a.hidden=!mode;a.replaceChildren();$('q').placeholder=mode?AGENT_FOR[mode][2]:CHAT_HINT;$('agentuse').setAttribute('aria-pressed',!!mode);if(!mode)return
+ icon(a,AGENT_FOR[mode][0]);let t=el(a,'span');el(t,'b',AGENT_FOR[mode][1]+'. ');t.append(AGENT_FOR[mode][3]);btn(a,'x','Remove',()=>{pickAgent('');$('q').focus()});icons();$('q').focus()
+}
+function agentMenu(e){menu(e,[['message-square','Normal message',()=>{pickAgent('');$('q').focus()}],['app-window','Task in Mac apps',()=>pickAgent('Computer')],['globe','Task on the web',()=>pickAgent('Browse')],...(agentUI.repeats.length?['-',...agentUI.repeats.map(r=>['play','Repeat “'+r.name+'”, no AI model needed',()=>agentStart('repeat',{kept:r.id})])]:[])])}
+async function agentStart(op,args){
+ if(busy||submitting)return message('Finish or stop the current task first');submitting=true;composer();let room=current
+ try{agentTake(await askAgent(op,{...args,room}));return true}catch(e){failure(e);return false}finally{submitting=false;composer()}
+}
+async function agentSend(){
+ if(staged.length)return message('The agent cannot use attached files. Remove them, or send this as a normal message.')
+ let text=q.value.trim(),mode=agentFor;if(await agentStart('start',{task:text,mode,think:prefs.depth==='Deep'})){clearTimeout(draftTimer);draftSave=null;pickAgent('');if(q.value.trim()===text){q.value='';q.style.height='auto'}composer()}
+}
+function chatLive(){let box=$('agentchat'),v=agentUI.live;if(!box||!v?.turn||box.parentElement.id!=='t'+v.turn)return;liveInto(box,$('chat'));$('statusText').textContent=v.paused?'Paused':v.status}
+function chatKeep(){let k=agentUI.keep;for(let a of document.querySelectorAll('#thread .tools[data-run]'))if(k&&+a.dataset.run===k.run&&!a.querySelector('.keepsteps')){agentKeep(a);a.lastChild.classList.add('keepsteps');icons()}else if(!k||+a.dataset.run!==k.run)a.querySelector('.keepsteps')?.remove()}
+// What the agent did for a message. Fetched when it is opened.
+function agentTurn(section,answer,stats){
+ if(answer===null||!stats)return;let info=JSON.parse(stats);if(!info.state)return
+ let d=el(section,'details','','agentsteps');el(d,'summary',(info.mode==='Browse'?'On the web':'In Mac apps')+' · '+info.steps+(info.steps===1?' step':' steps')+({stopped:' · stopped',failed:' · failed',interrupted:' · interrupted'}[info.state]||''))
+ d.ontoggle=async()=>{if(!d.open||d.dataset.done)return;d.dataset.done=1;let r=await agentTry('run',{run:info.run});if(!r)return void el(d,'p','The steps were removed in the Agent panel.','muted');for(let s of r.steps)agentStep(d,s);icons()}
+}
+function agentData(v){
+ if(v.done){agentUI.live=null;agentGuard();agentLoad();if(v.changed||dev.on){recheck();refreshAll()}return}
+ if(!v.live)return;let fresh=!agentUI.live;v.live.task=agentUI.live?.task||agentUI.task;let steps=agentUI.live?.steps.length;agentUI.live=v.live;if(fresh)drawAgent();else drawLive();if(steps!==v.live.steps.length&&v.live.saved.length)recheck()
+}
+$('agentgo').onclick=async()=>{if(agentUI.live)return agentTry('stop');let box=$('agenttask'),task=box.value.trim();if(!task)return;if(!dev.folder&&!AWAY.includes(agentUI.mode))return message('Open a folder first');if(['Edit','Agent'].includes(agentUI.mode)&&!dev.folder.trusted)return trustBox(()=>$('agentgo').click());agentUI.task=task;let v=await agentTry('start',{task,mode:agentUI.mode,think:prefs.depth==='Deep'});if(v){box.value='';agentTake(v);if(agentUI.live)agentUI.live.task=task;drawAgent()}}
+$('agenttask').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&(e.metaKey||prefs.send!=='Command Enter')){e.preventDefault();if(!agentUI.live)$('agentgo').click()}}
+post('load')
+askAgent('view').then(agentTake,()=>{})

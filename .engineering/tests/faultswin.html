@@ -1,0 +1,68 @@
+<script>
+// Injected faults in the real window with a stand-in engine: damaged settings, a damaged history file, a full disk.
+// The mode arrives as the argument. Every fault is made inside the synthetic profile only.
+(async()=>{
+ const mode=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(50)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,500)])
+ const state=()=>composerBox.dataset.state,chips=()=>[...attachbar.querySelectorAll('.chip')]
+ const said=()=>notice.hidden?'':notice.textContent
+ const sendOne=async text=>{let n=rows.length;fill(text);await until(()=>state()==='READY','ready');go.click();await until(()=>rows.length>n&&!busy,'answer to '+text);await wait(300)}
+ try{
+  await until(()=>all.length,'the window loaded its chats')
+  if(mode==='settings'){
+   check('opens with damaged settings and shows the chat list',all.length>=1&&document.querySelectorAll('#chats button,nav button').length>0,all.length)
+   check('the stored text of a damaged setting is not run as a page script',window.__ran===undefined&&!document.querySelector('img[src="x"]'),String(window.__ran))
+   check('the chat with a message whose attachment record is unreadable is shown',rows.length===1&&document.body.innerText.includes('SEED-QUESTION')&&document.body.innerText.includes('SEED-ANSWER'),rows.length+' '+document.body.innerText.slice(0,200))
+   check('an unreadable waiting-file record is left out, the good one is shown',chips().length===1&&attachbar.textContent.includes('kept.txt'),attachbar.textContent)
+   post('snapshot',{file:'shot-fault-settings'});await wait(600)
+   await sendOne('AFTER-DAMAGE still works')
+   check('a new message can be sent and is answered',rows.at(-1)[1]==='AFTER-DAMAGE still works'&&/Stand-in answer/.test(rows.at(-1)[2]),JSON.stringify(rows.at(-1)).slice(0,200))
+   setPref('theme','Dark');await wait(500)
+   check('a damaged appearance setting can be replaced from Settings',prefs.theme==='Dark'&&document.body.classList.contains('dark'),prefs.theme+' '+document.body.className)
+   settings('General');await wait(600)
+   let sel=[...pane.querySelectorAll('select')].map(s=>s.getAttribute('aria-label')+'='+s.value)
+   check('Settings opens and every menu shows a real choice',sel.length>=3&&sel.every(s=>!/=$/.test(s)),sel.join(' | '))
+   modal.close()
+  }
+  if(mode==='garbage'||mode==='cut'){
+   check('opens with an empty history instead of failing',all.length>=1&&rows.length===0,all.length+' '+rows.length)
+   check('the first-run setup screens are not shown again',!modal.open,modal.open&&modal.textContent.slice(0,80))
+   await until(()=>/damaged/.test(said()),'the notice about the damaged history file',8000)
+   let name=(said().match(/history\.damaged-[0-9-]+\.db/)||[''])[0]
+   check('says the history was damaged, where the old file is, and that a new one was started',/could not be opened/.test(said())&&name&&/new empty history/.test(said()),said())
+   post('error',{text:'INFO notice: '+said()})
+   post('snapshot',{file:'shot-fault-'+mode});await wait(600)
+   await wait(8000);check('the notice stays until OK is pressed',/damaged/.test(said()),said())
+   let ok=[...notice.querySelectorAll('button')].find(b=>b.textContent==='OK');ok&&ok.click();await wait(200)
+   check('OK closes the notice',notice.hidden,said())
+   await sendOne('NEW-HISTORY message')
+   check('a message can be sent into the new history',rows.length===1&&rows[0][1]==='NEW-HISTORY message',rows.length)
+   log.push(['aside',true,name])
+  }
+  if(mode==='diskfull'){
+   const text=(name,body)=>new File([body],name,{type:'text/plain'})
+   addFiles([text('kept.txt','this file was attached before the disk filled')]);await until(()=>staged.length===1&&state()==='READY','first file')
+   addFiles([text('full-late.txt','attached when the disk is full')]);await wait(2500)
+   let c=chips().find(c=>c.textContent.includes('full-late.txt'))
+   post('error',{text:'INFO attach: '+(c?c.textContent:'no card')+' | notice '+said()})
+   check('attaching with a full disk: says there is not enough space, earlier file kept',staged.length===1&&/not enough free disk space/.test(c?c.textContent:said()),(c?c.textContent:'no card')+' / '+said())
+   if(c){let b=[...c.querySelectorAll('button')].pop();b&&b.click();await wait(400)}
+   fill('DISKFULL-QUESTION must not be lost');await until(()=>state()==='READY','ready');go.click();let heard='';for(let i=0;i<60&&!heard;i++){await wait(50);heard=said()}
+   post('error',{text:'INFO send: '+said()+' | box '+q.value+' | staged '+staged.length+' rows '+rows.length})
+   check('sending with a full disk: says the disk is full and that the message is kept',/disk is full/.test(heard)&&/still in the box/.test(heard),heard);await wait(600)
+   check('sending with a full disk: the typed message is still in the box',q.value==='DISKFULL-QUESTION must not be lost',q.value)
+   check('sending with a full disk: the attached file is still attached',staged.length===1&&attachbar.textContent.includes('kept.txt'),attachbar.textContent)
+   check('sending with a full disk: no half-saved message, the app is not left waiting',rows.length===0&&!busy&&!go.disabled,rows.length+' busy '+busy)
+   post('snapshot',{file:'shot-fault-diskfull'});await wait(600)
+   await until(()=>notice.hidden,'earlier notice gone');setPref('pace','Fast');await until(()=>said(),'a notice about the setting',3000)
+   post('error',{text:'INFO pref: '+said()})
+   check('saving a setting with a full disk: says it was not saved and why',/not saved/.test(said())&&/disk is full/.test(said()),said())
+   // space is free again: the same message goes out with its file
+   fill('SPACE-FREED the same message');await until(()=>state()==='READY','ready again');go.click();await until(()=>rows.length===1&&!busy,'answer after space was freed');await wait(300)
+   check('after space is freed the message is sent with its file',rows[0][1]==='SPACE-FREED the same message'&&(rows[0][9]||'').includes('kept.txt')&&/Stand-in answer/.test(rows[0][2]),JSON.stringify(rows[0]).slice(0,300))
+  }
+ }catch(e){check('script',false,e.message+' | state '+composerBox.dataset.state+' staged '+staged.length+' turns '+rows.length+' notice '+(notice.hidden?'':notice.textContent))}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

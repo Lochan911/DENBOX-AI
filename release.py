@@ -1,0 +1,1182 @@
+import hashlib,os,json,threading,subprocess,sqlite3,sys,base64,mimetypes,pathlib,signal,fcntl,time
+import AppKit as A, WebKit as W,objc
+from PyObjCTools import AppHelper
+lock=open('instance','w')
+try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:sys.exit()
+import runpy,shutil,tempfile,traceback,uuid,re,urllib.parse
+backup=__import__("types").SimpleNamespace(**runpy.run_path("backup.py"))
+def startup_trash(path):
+ # The macOS Trash, from where the owner can put things back. Used only at start, before anything is open.
+ ok,_,_=A.NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(A.NSURL.fileURLWithPath_(str(path.absolute())),None,None)
+ if not ok:raise OSError('not moved')
+def reopen(note):
+ """Quits and opens the app again, so a restore or removal happens before anything is open. A development copy
+ has no app to open, so it says what to do instead."""
+ bundle=next((p for p in pathlib.Path('release.py').resolve().parents if p.suffix=='.app'),None)
+ if not bundle:return send({'notice':note})
+ # Opens the app again once this process has ended (gives up after a minute, e.g. if quitting is cancelled).
+ subprocess.Popen(['/bin/sh','-c','i=0; while kill -0 "$1" 2>/dev/null; do i=$((i+1)); [ $i -gt 300 ] && exit 0; sleep 0.2; done; exec /usr/bin/open "$2"','reopen',str(os.getpid()),str(bundle)],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ app.terminate_(None)
+removed=backup.apply_removal(startup_trash)   # data the owner chose to remove, moved before any database is opened
+restored=backup.apply_pending()   # a restore the owner confirmed, put in place before any database is opened
+attachments=__import__("types").SimpleNamespace(**runpy.run_path("attachments.py"))
+store,set_aside=runpy.run_path('store.py')['opened']()
+db=store.db
+voice=None
+job=None
+def caseenv(extra={}):
+ project=db.execute('select project from rooms where id=?',(store.current,)).fetchone()[0] or ''
+ env={**os.environ,**extra};env.pop('HARBOR_CASE',None)
+ if project.startswith('Case: ') and project[6:].strip():env['HARBOR_CASE']=project[6:].strip()
+ return env
+def send(data):
+ if 'rows' in data and 'current' in data:
+  data['votes']=store.feedback(data['current'])
+ view.evaluateJavaScript_completionHandler_('receive('+json.dumps(data)+')',None)
+def powermode():
+ """The performance mode that applies now, and why if it is not the chosen one. Two quick readings, no measuring of load."""
+ return perf.effective(store.prefs.get('power'),perf.heat(),**perf.power())
+def tuned():
+ mode,why=powermode()
+ if why and not toldpower[0]:send({'notice':why})
+ toldpower[0]=bool(why)
+ return dict(perf.settings(mode,store.prefs.get('depth','Auto'),store.prefs.get('video','Balanced')),HARBOR_POWER=mode)
+toldpower=[False]
+def history():
+ send(store.packet())
+def artifact(n):
+ """The file behind a name shown in a chat, or nothing."""
+ if pathlib.Path(n).name!=n or not any(n in store.records(r[0]) for r in db.execute("select files from turns")):return None
+ f=pathlib.Path('artifacts')/n
+ return None if f.is_symlink() or not f.is_file() else f
+class Pages(A.NSObject, protocols=[objc.protocolNamed('WKURLSchemeHandler')]):
+ """Serves HTML made in a chat from its own address. It gets its own rules there instead of the app's, and no network."""
+ def webView_startURLSchemeTask_(self,v,task):
+  url=task.request().URL();f=artifact(str(url.lastPathComponent() or ''));raw=f.read_bytes() if f and f.suffix=='.html' else b'Not available.'
+  rules="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; sandbox allow-scripts"
+  task.didReceiveResponse_(A.NSHTTPURLResponse.alloc().initWithURL_statusCode_HTTPVersion_headerFields_(url,200 if f else 404,'HTTP/1.1',{'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':rules}))
+  task.didReceiveData_(A.NSData.dataWithBytes_length_(raw,len(raw)));task.didFinish()
+ def webView_stopURLSchemeTask_(self,v,task):pass
+def emit(data):AppHelper.callAfter(send,data)
+space=runpy.run_path('devspace.py');Problem=space['Problem']
+def trash(path):
+ ok,_,error=A.NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(A.NSURL.fileURLWithPath_(str(path)),None,None)
+ if not ok:raise Problem('macOS could not move it to the Trash, so it was left in place.')
+dev=space['Dev'](db,emit,trash)
+agents=runpy.run_path('agent.py')
+def fromagent(v):
+ if 'ended' in v['agent']:AppHelper.callAfter(agentdone,*v['agent']['ended'])
+ else:emit(v)
+extends=runpy.run_path('extend.py');Trouble=extends['Trouble']
+extend=extends['Extend'](db,trash)
+def onmain(f):
+ """Runs f on the main thread for a worker thread and returns its result."""
+ out,ready=[],threading.Event()
+ def go():
+  try:out.append((f(),None))
+  except Exception as e:out.append((None,e))
+  ready.set()
+ AppHelper.callAfter(go)
+ if not ready.wait(60):raise Trouble('The app did not respond in time.')
+ if out[0][1]:raise out[0][1]
+ return out[0][0]
+perf=__import__('types').SimpleNamespace(**runpy.run_path('perf.py'));gate=runpy.run_path('gate.py');browse=runpy.run_path('browse.py');control=runpy.run_path('control.py')
+def outsidenews(e):
+ if e=='stop':agent.stopping.set();AppHelper.callAfter(agent.stop)   # refused from this moment, even if the window is busy
+webwin=browse['Window'](outsidenews);appwin=control['Window'](outsidenews)
+far={'Browse':lambda stop,ask:browse['Browse'](webwin,stop,ask),'Computer':lambda stop,ask:control['Control'](appwin,stop,ask)}
+agent=agents['Agent'](db,dev,fromagent,Problem,extend=extend,module=extends,onmain=onmain,far=far,gate=gate['Gate'],journal=gate['Journal']())
+def record():
+ """What the agent did in apps and on the web, newest task first, with the task's own words."""
+ names=onmain(lambda:dict(db.execute('select id,task from agent_runs').fetchall()))
+ return [dict(t,task=names.get(t['run'],'')[:200]) for t in agent.journal.all()]
+for run_,turn_ in store.runs().items():
+ # The app closed during a task from a chat: the message gets the task's own account of where it stopped.
+ told_=agent.one(run_)
+ if told_ and told_['state']=='interrupted':db.execute("update turns set response=?,stats=? where id=? and response like 'Interrupted.%'",(told_['answer'],json.dumps(dict(run=run_,mode=told_['mode'],state='interrupted',steps=len(told_['steps']))),turn_));db.commit()
+def hands(x):
+ """The Computer use page: what macOS allows the helper to do. Only the owner can change that, in System Settings."""
+ op,a=x.get('op'),x.get('args') or {}
+ def work():
+  try:
+   if op=='settings':
+    page={'screen':'Privacy_ScreenCapture'}.get(a.get('what'),'Privacy_Accessibility')
+    onmain(lambda:A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.URLWithString_('x-apple.systempreferences:com.apple.preference.security?'+page)));v={}
+   elif op=='record':v=record()
+   elif op=='erase':
+    if agent.busy():raise RuntimeError('Wait until the agent has finished, or stop it.')
+    agent.journal.clear();v={}
+   elif op=='export':
+    text=json.dumps(dict(app='DENBOX AI '+VERSION,about='Actions in Computer and Browse mode. Typed text is not recorded.',tasks=record()),indent=1,ensure_ascii=False)
+    def save():
+     panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('DENBOX actions.json')
+     if panel.runModal()==A.NSModalResponseOK:store.save_export(panel.URL().path(),text);return True
+    v={}
+    try:done=onmain(save)
+    except OSError:raise RuntimeError('Could not save the record. Check free space and choose a writable folder.')
+    if done:emit({'notice':'Saved'})
+   else:
+    if agent.busy():raise RuntimeError('Wait until the agent has finished, or stop it.')
+    try:
+     if op=='ask':appwin.ask('ask',quitting,what=a.get('what'));time.sleep(1)
+     v=appwin.ask('status',quitting)
+    finally:appwin.close()
+   emit({'dev':{'id':x.get('id'),'ok':v}})
+  except Exception as e:emit({'dev':{'id':x.get('id'),'error':str(e) or 'That did not work.'}})
+ threading.Thread(target=work,daemon=True).start()
+def diagnose(x):
+ """Diagnostics & System Health. Every button does what it says; slow work runs off the main thread."""
+ op=x.get('op');rid=x.get('id')
+ def reply(v):AppHelper.callAfter(send,{'dev':{'id':rid,'ok':v}})
+ def fail(e):AppHelper.callAfter(send,{'dev':{'id':rid,'error':str(e) or 'That did not work.'}})
+ def state():return dict(version=VERSION,engine=breaker.state,safe=boot['safe'],nextsafe=pathlib.Path('safe-mode').exists(),events=health.events(40),mic=store.prefs.get('perm.microphone','not asked'),busy=bool(job))
+ def work():
+  try:
+   if op in ('run','status'):
+    checks=health.check(VERSION) if op=='run' else []
+    if op=='run':
+     onmain(lambda:store.setting('health.last',str(time.time())));health.record('diagnostics','%d checks, %d not OK'%(len(checks),sum(c['status']!='OK' for c in checks)))
+    reply(dict(state(),checks=checks,last=float(store.prefs.get('health.last',0))))
+   elif op=='load':
+    mode,why=onmain(powermode);reply(dict(perf.measure(),mode=mode,why=why,speeds=perf.speeds()[-20:]))
+   elif op=='models':
+    t=[0]
+    def prog(done,total):
+     if time.time()-t[0]>.5:t[0]=time.time();AppHelper.callAfter(send,{'healthProgress':round(100*done/total)})
+    reply(dict(state(),checks=[health.verify_models(prog)]))
+   elif op=='integrity':reply(dict(state(),checks=[health.integrity()]))
+   elif op=='repair':
+    files=onmain(lambda:[json.loads(c)['file'] for (c,) in db.execute('select card from staged')])
+    reply(dict(state(),done=health.repair(files)))
+   elif op=='restart':
+    def go():
+     stop();cool();breaker.restarting()
+    onmain(go);reply(dict(state(),done=['Model processes started by DENBOX AI were stopped. The next message starts the model fresh.']))
+   elif op=='export':
+    text=health.report(VERSION,health.check(VERSION),breaker.state)
+    def save():
+     panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('DENBOX diagnostic report.txt')
+     if panel.runModal()==A.NSModalResponseOK:store.save_export(panel.URL().path(),text);return True
+     return False
+    try:saved=onmain(save)
+    except OSError:return fail('Could not save the report. Check free space and choose a writable folder.')
+    reply(dict(state(),done=['Report saved. It contains no chats, attachments, passwords or keys.'] if saved else []))
+   elif op=='logs':
+    # Without a log file Finder would be asked to show nothing, and nothing would happen: the data folder is shown instead.
+    if pathlib.Path('app.log').is_file():onmain(lambda:A.NSWorkspace.sharedWorkspace().selectFile_inFileViewerRootedAtPath_(str(pathlib.Path('app.log').resolve()),''));reply(state())
+    else:onmain(lambda:A.NSWorkspace.sharedWorkspace().selectFile_inFileViewerRootedAtPath_(None,str(pathlib.Path('.').resolve())));reply(dict(state(),done=['There is no log file yet. The folder where it will be written is shown instead.']))
+   elif op=='privacy':
+    page=x.get('page')
+    if page not in ('Privacy_Microphone','Privacy_Accessibility','Privacy_ScreenCapture'):return fail('Unknown settings page')
+    onmain(lambda:A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.URLWithString_('x-apple.systempreferences:com.apple.preference.security?'+page)));reply(state())
+   elif op=='clear':health.clear_events();reply(dict(state(),done=['Diagnostic history cleared.']))
+   elif op=='safe':
+    health.set_safe(bool(x.get('on')));reply(dict(state(),done=['Safe mode starts the next time you open DENBOX AI. Quit and reopen it now to use it.' if x.get('on') else 'Safe mode ends the next time you open DENBOX AI.']))
+   else:fail('Unknown request')
+  except Exception as e:fail(e)
+ threading.Thread(target=work,daemon=True).start()
+hub=__import__('types').SimpleNamespace(**runpy.run_path('models.py'))
+machine_info={}
+downloads={};download_gate=threading.Lock();hubvault=extends['Vault']();hub.recover()
+RUNTIME='denbox-runtime/bin/python3'
+_supported={}
+def supported():
+ """Model types the bundled runtime can load, asked from the runtime itself once."""
+ if not _supported:
+  r=subprocess.run([RUNTIME,'-I','modelcheck.py','supported'],capture_output=True,text=True,timeout=120)
+  v=json.loads(r.stdout or '{}');_supported.update(lm=set(v.get('lm',[])),vlm=set(v.get('vlm',[])))
+ return _supported
+def smoke(key):
+ """LOADING, SMOKE TEST, then READY only after the model really answered on this Mac."""
+ e=hub.installed().get(key)
+ if not e:return
+ hub.update(key,state='LOADING');AppHelper.callAfter(send,{'modelProgress':dict(key=key,state='LOADING')})
+ try:
+  with open('gpu.lock','a') as gate:
+   fcntl.flock(gate,fcntl.LOCK_EX)
+   hub.update(key,state='SMOKE TEST');AppHelper.callAfter(send,{'modelProgress':dict(key=key,state='SMOKE TEST')})
+   r=subprocess.run([RUNTIME,'-I','modelcheck.py','smoke',e['path']],capture_output=True,text=True,timeout=900)
+  v=json.loads(r.stdout.strip().splitlines()[-1])
+ except subprocess.TimeoutExpired:v=dict(ok=False,error='The test answer took longer than 15 minutes. This Mac may not have enough memory for this model.')
+ except OSError as err:v=dict(ok=False,error='The built-in runtime could not start (%s). Download DENBOX AI again.'%(err.strerror or err))
+ except (ValueError,IndexError):v=dict(ok=False,error='The model check stopped unexpectedly.')
+ if v.get('ok'):
+  hub.update(key,state='READY',kind=v['kind'],check=v,error=None);health.record('model_ready',key.split('@')[0])
+ else:
+  hub.update(key,state='FAILED',error=v.get('error') or 'It loaded but did not give a usable answer: %r'%v.get('answer'),check=v);health.record('model_failed',key.split('@')[0])
+ AppHelper.callAfter(send,{'modelProgress':dict(key=key,state=hub.installed().get(key,{}).get('state'),check=v)})
+def modelhub(x):
+ """Preferences, Models and the first-run setup. Network and disk work runs off the main thread."""
+ op=x.get('op');rid=x.get('id')
+ def reply(v):AppHelper.callAfter(send,{'dev':{'id':rid,'ok':v}})
+ def fail(e):AppHelper.callAfter(send,{'dev':{'id':rid,'error':str(e) or 'That did not work.'}})
+ def token():
+  try:return hubvault.get('huggingface') or None
+  except Exception:return None
+ def listing():
+  have=hub.installed();a=hub.active()
+  if not machine_info:
+   machine_info.update(chip=health.sysctl('machdep.cpu.brand_string'),architecture=os.uname().machine)
+  return dict(machine_info,installed=[dict(v,key=k) for k,v in have.items()],active=a,downloads=[dict(key=k,state='DOWNLOADING',done=d.done,total=d.total) for k,d in list(downloads.items()) if d],
+              memory=round(hub.memory_gb()),free=round(shutil.disk_usage('.').free/2**30),token=bool(token()),consent=store.prefs.get('cloud.consent')=='1',
+              paused=[dict(v,key=k) for k,v in hub.registry().items() if isinstance(v,dict) and v.get('state') in ('PAUSED','FAILED') and not (hub._folder(v) and hub._folder(v).is_dir())])
+ def start_download():
+  i=hub.details(str(x.get('repo','')),str(x.get('commit') or 'main'),token())
+  try:cfg=json.loads(hub._get('%s/%s/resolve/%s/config.json'%(hub.HUB,i['repo'],i['commit'])).read(200000))
+  except (hub.HubError,ValueError):cfg=None
+  st,why,kind=hub.compatibility(i,supported(),cfg)
+  if st!='supported':return fail(' '.join(why) or 'This model cannot be used.')
+  i['kind']=kind
+  def emit(v):
+   AppHelper.callAfter(send,{'modelProgress':v})
+   if v['state'] in ('INSTALLED','FAILED','PAUSED','CANCELED','BUSY'):
+    downloads.pop(v['key'],None)
+    if v['state']=='INSTALLED':threading.Thread(target=smoke,args=(v['key'],),daemon=True).start()
+  d=hub.Download(i,emit,token());downloads[d.key]=d
+  health.record('model_download',i['repo'])
+  threading.Thread(target=d.run,daemon=True).start();reply(dict(key=d.key,size=i['size']))
+ def work():
+  nonlocal op
+  try:
+   if op=='list':reply(listing())
+   elif op=='recommend':
+    out=[]
+    available=shutil.disk_usage(hub.ROOT if hub.ROOT.exists() else '.').free
+    for r in hub.RECOMMENDED:
+     try:
+      i=hub.details(r['repo']);cfg=json.loads(hub._get('%s/%s/resolve/%s/config.json'%(hub.HUB,r['repo'],i['commit'])).read(200000))
+      st,why,kind=hub.compatibility(i,supported(),cfg)
+      out.append(dict(r,commit=i['commit'],size=i['size'],need=hub.estimate(i,cfg),status=st,reasons=why,kind=kind,license=i['license'],storage=hub.download_space(i['size'],available)))
+     except (hub.HubError,ValueError) as e:out.append(dict(r,status='unknown',reasons=[str(e) if isinstance(e,hub.HubError) else 'Invalid config.json.']))
+    reply(dict(listing(),recommended=out,available=available,preferred=hub.recommended_repo(out,hub.memory_gb())))
+   elif op=='search':
+    warnings=[]
+    rows=hub.search(str(x.get('text',''))[:80],x.get('kind',''),x.get('sort','downloads'),int(x.get('page',0)),token=token(),warnings=warnings)
+    reply(dict(rows=rows,warning=warnings[0] if warnings else None))
+   elif op=='details':
+    i=hub.details(str(x.get('repo','')),token=token())
+    try:cfg=json.loads(hub._get('%s/%s/resolve/%s/config.json'%(hub.HUB,i['repo'],i['commit']),token()).read(200000))
+    except (hub.HubError,ValueError):cfg=None
+    st,why,kind=hub.compatibility(i,supported(),cfg)
+    try:card=hub.readme(i['repo'],i['commit'],token())
+    except hub.HubError:card=''
+    config=cfg if isinstance(cfg,dict) else {}
+    nested=config.get('text_config') or {}
+    context=config.get('max_position_embeddings') or (nested.get('max_position_embeddings') if isinstance(nested,dict) else None)
+    known=all(f['size'] is not None for f in i['download'])
+    reply(dict(i,files=i['download'],size=i['size'] if known else None,status=st,reasons=why,kind=kind,
+               need=hub.estimate(i,config) if config and known else None,context=context if type(context) is int and context>0 else None,card=card[:20000]))
+   elif op=='download':
+    with download_gate:
+     if downloads:return fail('One download at a time. Wait for the current one or pause it.')
+     downloads['…']=None   # reserved while the model details are fetched, so a second click cannot start another
+    try:start_download()
+    finally:downloads.pop('…',None)
+   elif op=='discard':hub.discard(str(x.get('key')));reply(listing())
+   elif op in ('pause','cancel'):
+    d=downloads.get(x.get('key'))
+    if d:d.pause('paused' if op=='pause' else 'canceled')
+    elif op=='cancel':hub.discard(str(x.get('key')))
+    reply(listing())
+   elif op=='resume':
+    e=hub.registry().get(x.get('key'))
+    if not isinstance(e,dict):return fail('Nothing to resume.')
+    if not (e.get('repo') and e.get('commit')):return fail('This download did not start, so there is nothing to resume. Discard it and download the model again.')
+    x.update(repo=e['repo'],commit=e['commit']);op='download';return work()
+   elif op=='check':smoke(str(x.get('key')));reply(listing())
+   elif op=='use':
+    if job:return fail('Wait until the current answer has finished.')
+    hub.set_active(str(x.get('key')));onmain(cool);reply(listing())
+   elif op=='remove':
+    if job:return fail('Wait until the current answer has finished.')
+    was=hub.remove(str(x.get('key')));reply(dict(listing(),notice='That was the model in use. No model is chosen now: pick another before sending a message.' if was else None))
+   elif op=='import':
+    def pick():
+     panel=A.NSOpenPanel.openPanel();panel.setCanChooseFiles_(False);panel.setCanChooseDirectories_(True)
+     return str(panel.URL().path()) if panel.runModal()==A.NSModalResponseOK else None  # model folder
+    folder=testpick() if TEST_FOLDERS else onmain(pick)
+    if not folder:return reply(listing())
+    try:key=hub.import_folder(folder,supported())
+    except hub.DoctorBlocked as e:
+     doctorlast[0]=e.report;return reply(dict(listing(),doctor=e.report))
+    smoke(key);reply(listing())
+   elif op=='doctor':
+    # Checks a folder without importing it: read only, nothing from the folder runs, nothing leaves the Mac.
+    def pick():
+     panel=A.NSOpenPanel.openPanel();panel.setCanChooseFiles_(False);panel.setCanChooseDirectories_(True);panel.setPrompt_('Check')
+     return str(panel.URL().path()) if panel.runModal()==A.NSModalResponseOK else None
+    folder=testpick() if TEST_FOLDERS else onmain(pick)
+    if not folder:return reply({})
+    doctorlast[0]=hub.doctor()['inspect'](folder,supported(),hub.memory_gb());reply(dict(doctor=doctorlast[0]))
+   elif op=='doctorSave':
+    if not doctorlast[0]:return fail('Check a model folder first.')
+    text=hub.doctor()['markdown'](doctorlast[0])
+    def ask():
+     panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('DENBOX compatibility report.md')
+     return str(panel.URL().path()) if panel.runModal()==A.NSModalResponseOK else None
+    path=testpick() if TEST_FOLDERS else onmain(ask)
+    if not path:return reply({})
+    try:pathlib.Path(path).write_text(text)
+    except OSError as e:return fail('The report could not be saved (%s). Nothing was written.'%(e.strerror or e))
+    reply(dict(notice='Report saved. It names files only inside the model folder and holds no chats, paths or tokens.'))
+   elif op=='token':
+    t=str(x.get('token','')).strip()
+    if not t:hubvault.drop('huggingface');return reply(listing())
+    if not re.fullmatch(r'hf_[A-Za-z0-9]{20,80}',t):return fail('That does not look like a Hugging Face access token (it starts with hf_).')
+    try:who=json.load(hub._get(hub.HUB+'/api/whoami-v2',t))
+    except hub.HubError as e:return fail(str(e))
+    hubvault.put('huggingface',t);reply(dict(listing(),user=who.get('name')))
+   elif op=='cloudmodels':
+    q=urllib.parse.urlencode(dict(inference_provider='all',pipeline_tag='text-generation',sort='trendingScore',limit='30',search=str(x.get('text',''))[:80]))
+    reply(dict(rows=[dict(repo=d.get('id'),downloads=d.get('downloads'),likes=d.get('likes')) for d in hub._json(hub.HUB+'/api/models?'+q,token())]))
+   elif op=='usecloud':
+    if not token():return fail('Add your Hugging Face token first.')
+    if store.prefs.get('cloud.consent')!='1':return fail('Confirm how cloud answers work first.')
+    m=str(x.get('model',''))
+    if not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(:[a-z0-9-]+)?',m):return fail('Not a model name.')
+    hub.set_active(cloud=dict(model=m,provider='Hugging Face Inference Providers'));onmain(cool);reply(listing())
+   elif op=='source':
+    i=hub.details(str(x.get('repo','')),token=token())
+    onmain(lambda:A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.URLWithString_(i['source'])));reply({})
+   elif op=='consent':onmain(lambda:store.setting('cloud.consent','1' if x.get('on') else '0'));reply(listing())
+   else:fail('Unknown request')
+  except hub.HubError as e:fail(e)
+  except Exception as e:fail('%s: %s'%(type(e).__name__,str(e)[:200]))
+ threading.Thread(target=work,daemon=True).start()
+doctorlast=[None]   # the last compatibility report shown, for Save report
+TEST_FOLDERS=False   # tests/stage.py turns this on: folders and save places come from the test instead of file panels
+def testpick():
+ p=pathlib.Path('test-pick.txt')   # only read when TEST_FOLDERS is on, i.e. never in the app
+ return (p.read_text() or None) if p.exists() else None
+quitting=threading.Event();trying=set()
+def tryout(number,i):
+ """Connects once to read the list of tools."""
+ r=extend.ready(i)
+ if i in trying:raise Trouble('Already connecting.')
+ trying.add(i)
+ def work():
+  found=error=None
+  try:
+   c=extends['connect'](r,quitting)
+   try:found=c.tools()
+   finally:c.way.close()
+  except Trouble as e:error=extends['hide'](str(e),r)
+  except Exception as e:error='Could not connect ('+type(e).__name__+').'
+  def done():
+   trying.discard(i)
+   try:
+    if error:raise Trouble(error)
+    extend.learned(i,found);emit({'dev':{'id':number,'ok':extend.view()}})
+   except Trouble as e:emit({'dev':{'id':number,'error':str(e)}})
+  AppHelper.callAfter(done)
+ threading.Thread(target=work,daemon=True).start()
+looked=None
+def toolask(op,a):
+ global looked
+ if agent.busy() and op not in ('view','skill'):raise Problem('Wait until the coding agent has finished, or stop it.')
+ if op=='save':extend.save(a)
+ elif op=='remove':extend.remove(a['link'])
+ elif op=='switch':extend.switch(a['link'],a['on'] is True)
+ elif op=='allow':extend.allow(a['link'],a['tool'],a['on'] is True)
+ elif op=='skill':return extend.skill(a['name'])
+ elif op=='write':extend.write(a)
+ elif op=='erase':extend.erase(a['name'])
+ elif op=='look':
+  panel=A.NSOpenPanel.openPanel();panel.setCanChooseDirectories_(True);panel.setCanChooseFiles_(False);panel.setPrompt_('Look Inside')
+  if panel.runModal()!=A.NSModalResponseOK:return None
+  path=str(panel.URL().path());looked=(path,extends['measure'](path));return extends['inspect'](path)
+ elif op=='add':
+  if not looked:raise Problem('Choose the folder again.')
+  extend.add(*looked);looked=None
+ elif op=='plug':extend.plug(a['name'],a['on'] is True)
+ elif op=='unplug':extend.unplug(a['name'])
+ elif op=='clearlog':db.execute('delete from tool_log');db.commit()
+ return extend.view()
+know=__import__('types').SimpleNamespace(**runpy.run_path('knowledge.py'))
+adding=[None]
+def knowview():
+ """What Knowledge holds, and whether files are being added now."""
+ kdb=know.connect()
+ try:
+  if not (adding[0] and adding[0].poll() is None):know.tidy(kdb,0)   # no add runs (there is only ever one): nothing is in use
+  return dict(know.listing(kdb),adding=bool(adding[0] and adding[0].poll() is None))
+ finally:kdb.close()
+def knowadd(chosen):
+ """Adds files in a process of its own, so the window stays responsive and Stop can end it at once."""
+ p=adding[0]=subprocess.Popen([sys.executable,'-I','knowledge.py','add'],stdin=-1,stdout=-1,text=True,start_new_session=True)
+ def read():
+  added,failed=[],[]
+  try:
+   p.stdin.write(json.dumps([[c,pathlib.Path(c).name] for c in chosen])+'\n');p.stdin.close()
+   for line in p.stdout:
+    try:v=json.loads(line)
+    except ValueError:continue
+    if 'added' in v:added.append(v['added'])
+    if 'failed' in v:failed.append(v['why'])
+    emit({'knowledge':{'progress':v}})
+   p.wait()
+  except Exception:traceback.print_exc()
+  def done():
+   ended=p.returncode not in (0,None)
+   emit({'knowledge':{'view':knowview(),'added':added,'failed':failed,'stopped':ended}})
+  AppHelper.callAfter(done)
+ threading.Thread(target=read,daemon=True).start()
+def knowstop():
+ p=adding[0]
+ if p and p.poll() is None:
+  try:os.killpg(p.pid,signal.SIGTERM);p.wait(timeout=3)
+  except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+  except ProcessLookupError:pass
+def knowledge(x):
+ op,a=x.get('op'),x.get('args') or {}
+ try:
+  if op=='view':return knowview()
+  if op=='add':
+   if adding[0] and adding[0].poll() is None:raise Problem('Files are still being added. Wait until they are done, or stop them.')
+   panel=A.NSOpenPanel.openPanel();panel.setAllowsMultipleSelection_(True);panel.setCanChooseDirectories_(False);panel.setAllowedFileTypes_([t[1:] for t in know.TYPES]);panel.setPrompt_('Add')
+   if panel.runModal()!=A.NSModalResponseOK:return knowview()
+   chosen=[str(u.path()) for u in panel.URLs()]
+   if chosen:knowadd(chosen)
+   return knowview()
+  if op=='stop':knowstop();return knowview()
+  if op=='remove':
+   kdb=know.connect()
+   try:know.remove(kdb,int(a['doc']),trash)
+   finally:kdb.close()
+   return knowview()
+  if op=='open':
+   kdb=know.connect()
+   try:row=kdb.execute('select stored from docs where id=?',(int(a['doc']),)).fetchone()
+   finally:kdb.close()
+   f=know.ROOT/'originals'/row['stored'] if row else None
+   if not f or not f.is_file() or f.is_symlink():raise Problem('That document is no longer in Knowledge.')
+   A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.fileURLWithPath_(str(f.resolve())));return True
+  if op=='search':
+   kdb=know.connect()
+   try:return [dict(name=r['name'],where=know.where(r),text=r['text'][:600],words=r['words'],close=r['close'],doc=r['doc']) for r in know.search(kdb,str(a.get('text',''))[:500])]
+   finally:kdb.close()
+  raise Problem('Unknown request')
+ except know.Refused as e:raise Problem(str(e))
+def tools(x):
+ def work():
+  try:
+   if x['op']=='test':
+    if agent.busy():raise Problem('Wait until the coding agent has finished, or stop it.')
+    return tryout(x['id'],int(x['args']['link']))
+   return emit({'dev':{'id':x['id'],'ok':toolask(x['op'],x.get('args') or {})}})
+  except Trouble as e:raise Problem(str(e))
+ try:work()
+ except Problem as e:db.rollback();emit({'dev':{'id':x.get('id'),'error':str(e)}})
+ except Exception as e:traceback.print_exc();db.rollback();emit({'dev':{'id':x.get('id'),'error':'That did not work (%s).'%type(e).__name__}})
+def agentdone(run,answer,state):
+ """A task has ended. One that was started in a chat leaves its report there."""
+ try:agent.finish(run,answer,state)
+ finally:
+  if run.get('turn'):
+   db.execute('update turns set response=?,stats=? where id=? and response is null',(answer or 'The task ended without a report.',json.dumps(dict(run=run['id'],mode=run['mode'],state=state,steps=len(run['steps']))),run['turn']));db.commit();history()
+def chatting():
+ """True while a task that was started in a chat is running. The chat then counts as busy, as it does during an answer."""
+ return bool(agent.run and agent.run.get('turn'))
+def agentchat(room,start):
+ """Starts a task from the open chat: checks, start, then the message that shows it."""
+ if room!=store.current:raise Problem('That message belonged to another chat, so nothing was started.')
+ if db.execute('select temp from rooms where id=?',(room,)).fetchone()[0]:raise Problem('Agent tasks keep a record, so they do not run in a temporary chat.')
+ if caseenv().get('HARBOR_CASE'):raise Problem('Agent tasks do not run in a legal case. Use a normal chat.')
+ if store.db.execute('select 1 from turns where room=? and response is null',(room,)).fetchone():raise Problem('Wait for the chat answer to finish first.')
+ start()
+ try:
+  i=store.insert(agent.run['task'],kind='agent');agent.link(i)
+  db.execute('update turns set stats=? where id=?',(json.dumps(dict(run=agent.run['id'],mode=agent.run['mode'])),i));db.commit()
+ except Exception:agent.stop();raise
+ typed.pop(room,None);history()
+def agentask(x):
+ op,a=x.get('op'),x.get('args') or {}
+ if op=='start':
+  if job:raise Problem('Wait for the chat answer to finish first. Both use the same model.')
+  if talk:raise Problem('End voice chat first. Both use the same model.')
+  m=hub.active() or {}
+  if not(m.get('runtime')=='omlx' or (m.get('runtime')=='bundled' and m.get('kind')=='vision')):
+   raise Problem('The coding agent needs a model on this Mac that reads text and pictures (for example the recommended compact model). Choose one in Preferences, Models.' if m else 'Choose an AI model first: Preferences, Models.')
+  go=lambda:agent.start(a.get('task',''),a.get('mode'),dev.unsaved,a.get('think',False),a.get('resume'))
+  if a.get('room') is None:return go()
+  if a.get('mode') not in far:raise Problem('Only tasks in Mac apps or on the web start in a chat.')
+  agentchat(a['room'],go);return agent.view()
+ if op=='run':return agent.one(int(a['run']))
+ if op=='stop':agent.stop();return True
+ if op=='decide':return agent.decide(a.get('ask'),a.get('ok') is True,a.get('always') is True,a.get('note',''))
+ if op=='undo':return agent.undo(int(a['run']))
+ if op=='forget':return agent.forget(int(a['run']))
+ if op=='pause':return agent.pause(a.get('on') is True)
+ if op=='keep':return agent.keep(int(a['run']),a.get('name',''))
+ if op=='drop':return agent.drop(int(a['kept']))
+ if op=='repeat':
+  if job or talk:raise Problem('Wait for the chat answer to finish first.' if job else 'End voice chat first.')
+  if a.get('room') is None:return agent.repeat(int(a['kept']))
+  agentchat(a['room'],lambda:agent.repeat(int(a['kept'])));return agent.view()
+ return agent.view()
+plans=runpy.run_path('schedule.py')['Schedule'](db)
+background=None
+def idle():return (not job or background is not None) and not chatting()
+def launch(script,i,payload,env):
+ global job
+ job=subprocess.Popen([sys.executable,'-I',script],env=env,stdin=-1,stdout=-1,text=True,start_new_session=True)
+ threading.Thread(target=run,args=(job,i,payload),daemon=True).start()
+def perform(task,early=False):
+ """Runs a scheduled task in its own chat without changing which chat is open."""
+ global background
+ n,title,prompt,room=task
+ if not db.execute('select 1 from rooms where id=? and trashed=0',(room,)).fetchone():
+  room=db.execute('insert into rooms(title,updated) values(?,?)',(title,__import__('time').time())).lastrowid
+ plans.started(n,room,early=early)
+ past=db.execute("select question,response,files from turns where room=? and active=1 order by slot desc limit 2",(room,)).fetchall()[::-1]
+ i=store.insert(prompt,room=room);background=(room,title)
+ env={**os.environ,**tuned(),'HARBOR_MEMORY':json.dumps(store.notes(room))};env.pop('HARBOR_CASE',None)
+ launch('coordinator.py',i,[i,prompt,past],env);history();send({'schedules':plans.view(),'notice':'“%s” started in its own chat'%title})
+def tick():
+ AppHelper.callLater(20,tick)
+ if job or talk or agent.busy() or boot['safe']:return
+ task=plans.due()
+ if task:perform(task)
+speech=runpy.run_path('voice.py')
+talk=None
+def talkstate(state):
+ if talk:talk['state']=state;send({'talk':{'state':state}})
+def talkready():
+ t=talk
+ return bool(t) and not job and not t['hold'] and not (voice and voice.poll() is None)
+warm=None
+def cool():
+ """Unloads the model kept for voice chat. Two copies of Qwen4 must never be loaded together."""
+ global warm
+ p,warm=warm,None
+ if p and p.poll() is None:
+  try:os.killpg(p.pid,signal.SIGTERM);p.wait(timeout=3)
+  except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+  except ProcessLookupError:pass
+def heat():
+ global warm
+ if boot['safe']:return
+ if talk and not job and not (warm and warm.poll() is None) and not caseenv().get('HARBOR_CASE') and store.prefs.get('depth')!='Deep' and powermode()[0]!='Battery saver':
+  warm=subprocess.Popen(['./q4run','talkworker.py'],stdin=-1,stdout=-1,text=True,start_new_session=True)
+def converse(p,i,payload):
+ """One spoken turn with the model that is already loaded."""
+ result={'answer':'Stopped or interrupted.'};partial=''
+ try:
+  p.stdin.write(json.dumps(payload)+'\n');p.stdin.flush()
+  for line in p.stdout:
+   v=json.loads(line)
+   if 'answer' in v:result=v;partial='';break
+   if 'failed' in v:result={'answer':v['failed']};partial='';break
+   if 'stream' in v:
+    if isinstance(v['stream'],str):v['stream']=store.streamed(v['stream'])
+    partial=v['stream'];AppHelper.callAfter(progress,v)
+ except (OSError,ValueError):pass
+ if partial:result={'answer':partial+'\n\n*Stopped before this answer was finished.*'}
+ AppHelper.callAfter(finish,p,i,result)
+def talkstop(why='ended'):
+ global talk,voice
+ if not talk:return
+ if why in ('denied','restricted'):store.setting('perm.microphone',why)
+ elif talk.get('turn'):store.setting('perm.microphone','granted')
+ old,talk=talk,None;old['live'].stop()
+ if not job or job is not warm:cool()
+ if voice and voice.poll() is None and old['reading']:voice.terminate();voice=None
+ send({'talk':{'ended':why}})
+def talkstart():
+ global talk
+ if talk:return
+ if job:return send({'notice':'Wait for the answer to finish first.'})
+ if agent.busy():return send({'notice':'The agent is using the model. Stop it or wait for it to finish.'})
+ if not(pathlib.Path('speech/bin/python').exists() and pathlib.Path('whisper').exists()):return send({'notice':'Live voice needs the optional speech engine (Whisper on this Mac), which is not installed in this copy of DENBOX AI. Typing works as usual.'})
+ if (hub.active() or {}).get('runtime')=='cloud':return send({'notice':'Live voice works only with a model on this Mac. Your spoken words are not sent to the cloud.'})
+ session=dict(room=store.current,hold=False,reading=False,state='starting',turn=0)
+ def tell(v):AppHelper.callAfter(talkheard,session,v)
+ session['live']=speech['Voice'](tell,talkready);talk=session;talkstate('starting');heat()
+# Only with a pause after the first word, which Whisper writes as punctuation, so that "Computer science is ..." stays a question.
+TASK=__import__('re').compile(r'\W*(?:(?:hey|ok|okay)[\s,]+)?(computer|agent|browser|web)\s*[,.:;!\u2026-]+\s*(\S.{4,})',2|16)
+def talkheard(session,v):
+ if talk is not session:return
+ if 'ended' in v:return talkstop(v['ended'])
+ if 'heard' in v:
+  text=v['heard'][:4000]
+  spoken=TASK.match(text)
+  if spoken:
+   # An explicit call ("Computer, ...") is a task for the agent. Voice ends first: both need the model. Every step is still asked on screen.
+   auto=store.prefs.get('talksend')!='Let me check first';talkstop('task')
+   return send({'talk':{'task':{'mode':'Browse' if spoken[1].lower() in ('browser','web') else 'Computer','text':spoken[2].strip(),'send':auto}}})
+  if store.prefs.get('talksend')=='Let me check first':send({'talk':{'draft':text}});return talkstate('listening')
+  talk['hold']=True;talkstate('thinking');delegate.act({'action':'ask','q':text,'style':'Spoken'})
+  if job:talk['turn']=store.prefs.get('lastturn')
+  else:talk['hold']=False;talkstate('listening')
+  return
+ if 'state' in v:talk['state']=v['state']
+ send({'talk':v})
+def saying(text,then=None):
+ """Reads text aloud with the chosen voice."""
+ global voice
+ text=speech['sayable'](text)
+ if not text:return then and then()
+ command=['/usr/bin/say','-r',{'Slower':'150','Faster':'220'}.get(store.prefs.get('pace'),'180')]
+ if store.prefs.get('voice') in [v[0] for v in speech['voices']()]:command+=['-v',store.prefs['voice']]
+ voice=p=subprocess.Popen(command,stdin=-1)
+ def feed():
+  try:p.stdin.write(text.encode());p.stdin.close()
+  except OSError:pass
+  p.wait();__import__('time').sleep(.35)  # let the loudspeaker fall silent before listening again
+  if then:AppHelper.callAfter(then)
+ threading.Thread(target=feed,daemon=True).start()
+def talkanswer(i,answer):
+ """Reads the answer to a spoken message, then listens again."""
+ if not talk:return
+ session=talk
+ def again():
+  if talk is session:session.update(hold=False,reading=False);talkstate('listening')
+ if str(i)!=str(session['turn']) or answer=='Stopped or interrupted.' or answer.endswith('*Stopped before this answer was finished.*'):return again()
+ session['reading']=True;talkstate('speaking');saying(answer,again)
+leaving=False
+# Latest unsaved input by room. The page still debounces normal database writes.
+typed={}
+def leave():
+ """Asks before quitting loses unsaved code or stops a running command."""
+ global leaving
+ busy=sum(t.running() for t in dev.terms.values())
+ if leaving or not dev.unsaved and not busy and not agent.busy():return True
+ alert=A.NSAlert.alloc().init();alert.setMessageText_('Quit DENBOX AI?')
+ alert.setInformativeText_(' '.join(([f'{dev.unsaved} file(s) have unsaved changes that will be lost.'] if dev.unsaved else [])+([f'{busy} terminal(s) are running a command that will be stopped.'] if busy else [])+(['The coding agent is still working and will be stopped.'] if agent.busy() else [])))
+ alert.addButtonWithTitle_('Cancel');alert.addButtonWithTitle_('Quit Anyway')
+ leaving=alert.runModal()==A.NSAlertSecondButtonReturn
+ return leaving
+def folders(x):
+ """The two workspace requests that need macOS itself."""
+ if x['op']=='choose':
+  panel=A.NSOpenPanel.openPanel();panel.setCanChooseDirectories_(True);panel.setCanChooseFiles_(False);panel.setCanCreateDirectories_(True);panel.setPrompt_('Open Folder')
+  picked=str(panel.URL().path()) if panel.runModal()==A.NSModalResponseOK else None
+  dev.answer(x['id'],lambda:dev.open(picked) if picked else None,{})
+ else:
+  def show(path):A.NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([A.NSURL.fileURLWithPath_(str(dev.place(dev.root,path,follow=False) if path else dev.root))])
+  dev.answer(x['id'],show,x['args'])
+stopped=set()
+def stop():
+ if chatting():agent.stop()
+ if job:stopped.add(job)
+ if job and job.poll() is None:
+  try:os.killpg(job.pid,signal.SIGTERM);job.wait(timeout=2)
+  except subprocess.TimeoutExpired:os.killpg(job.pid,signal.SIGKILL);job.wait()
+  except ProcessLookupError:pass
+STYLES={'Shorter':'Answer much more briefly than usual: only the essentials.','More detail':'Answer in more depth than usual, with reasons and examples.','Spoken':'It will be read aloud. Answer in one to three short spoken sentences, without lists, headings, symbols or code, unless the user asks for more.','Simpler words':'Explain in plain everyday words for someone new to the subject.'}
+def appversion():
+ for parent in pathlib.Path('release.py').resolve().parents:
+  if parent.suffix=='.app' and (parent/'Contents/Info.plist').exists():
+   import plistlib;return plistlib.loads((parent/'Contents/Info.plist').read_bytes()).get('CFBundleShortVersionString','?')
+ return '0.9 development'
+VERSION=appversion()
+health=__import__('types').SimpleNamespace(**runpy.run_path('health.py'))
+boot=health.begin(VERSION);breaker=health.Breaker();said_boot=False
+if boot['safe']:
+ # Safe mode: optional parts that could be the cause are off. Chats, files and the model still work.
+ _skills=extend.skills;extend.offer=lambda *a,**k:{};extend.skills=lambda *a,**k:type(_skills(*a,**k))()
+beat=[time.monotonic()];lastline=[time.monotonic()]
+def heartbeat():
+ beat[0]=time.monotonic();AppHelper.callLater(1,heartbeat)
+def watchdog():
+ """Notices a frozen window or a model worker that has stopped talking, and records it. Checks every 2 s, cheaply."""
+ stalled=quiet=False
+ while not quitting.is_set():
+  time.sleep(2);gap=time.monotonic()-beat[0]
+  if gap>6 and not stalled:stalled=True;health.record('ui_stall','the window did not respond for %d s'%gap)
+  elif gap<2 and stalled:stalled=False;health.record('ui_recovered','the window responds again')
+  silent=time.monotonic()-lastline[0]
+  if job and job.poll() is None and silent>300 and not quiet:
+   quiet=True;health.record('worker_silent','no output for %d s'%silent);AppHelper.callAfter(send,{'notice':'The model has not reported progress for 5 minutes. You can stop it with the Stop button.'})
+  elif silent<300:quiet=False
+def about():
+ """What is on this Mac, measured when asked."""
+ def size(p):
+  p=pathlib.Path(p)
+  if p.is_file():return p.stat().st_size
+  return sum(os.lstat(os.path.join(d,f)).st_size for d,_,fs in os.walk(p.resolve()) for f in fs) if p.exists() else 0
+ a=hub.active() or {}
+ packs=[('image','Pictures'),('flux','Picture editing'),('video','Video'),('ltx','Video'),('gemma','Video prompts'),('speech','Speech'),('whisper','Transcription')]
+ emit({'about':dict(version=VERSION,folder=str(pathlib.Path('.').resolve()),model=dict(id=a.get('repo') or a.get('model') or 'No model chosen',revision=str(a.get('commit') or '')[:12],bytes=size(a['path']) if a.get('path') else 0,where='Cloud · '+a.get('provider','') if a.get('runtime')=='cloud' else 'On this Mac'),packs=[[n,u,size(n)] for n,u in packs if pathlib.Path(n).exists()],
+  stored=[[label,size(p)] for label,p in (('Chats, notes and settings','history.db'),('Files made in chats','artifacts'),('Legal cases','cases'),('Knowledge (your documents)','knowledge'),('Dropped files','imports'),('Agent undo copies','checkpoints'),('Copy from an earlier upgrade','history.before-v2.db'))])})
+answered_by={}   # turn → the model asked for it, recorded with its answer
+def finish(p,i,result):
+ global job,background
+ if job!=p:return
+ job=None;done,background=background,None
+ __import__('shutil').rmtree('watching',ignore_errors=True)   # still pictures of a video, also after Stop
+ rc=result.pop('_rc',0);perf.remember(result.get('stats'),powermode()[0])
+ try:
+  if p in stopped:stopped.discard(p)
+  elif rc not in (0,None) or result.get('answer','').startswith(('Worker failed','Render failed','Stopped or interrupted')):
+   if breaker.failed('model worker ended with code %s'%rc)=='DEGRADED':send({'notice':'The AI engine failed several times. Open Preferences, Diagnostics to restart it or see why.'})
+  else:breaker.worked()
+  if talk:heat()
+  elif p is warm:cool()
+ except Exception:traceback.print_exc()   # bookkeeping must not cost the answer or leave the chat waiting
+ kept=[a['file'] for a in json.loads((db.execute('select attached from turns where id=?',(i,)).fetchone() or ['[]'])[0] or '[]')]
+ result['answer']=store.plain(result['answer'])
+ by=answered_by.pop(i,'')
+ if by and isinstance(result.get('stats'),dict):result['stats']['model']=by   # which model wrote it, for versions and side by side
+ elif by and not result.get('stats'):result['stats']=dict(model=by)
+ db.execute('update turns set partial=null,response=?,files=?,stats=? where id=?',(result['answer'],json.dumps(kept+[f for f in result.get('files',[]) if f not in kept]),json.dumps(result['stats']) if result.get('stats') else '',i));db.commit();history();talkanswer(i,result['answer'])
+ if done:send({'finished':done})
+donations=__import__('types').SimpleNamespace(**runpy.run_path('donate.py'))
+def donation(which):
+ try:return donations.wallet(which)
+ except Exception as e:return dict(error='The donation details could not be checked, so nothing is shown. (%s)'%type(e).__name__)
+def progress(v,worker=None,turn=None,checkpoint=False):
+ if worker is not None and worker is not job:return
+ if checkpoint:
+  try:
+   with db:
+    db.execute('''update turns set partial=? where id=? and response is null
+                  and room in (select id from rooms where temp=0)''',(v['stream'],turn))
+  except Exception:traceback.print_exc()
+ if 'extract' in v:
+  db.execute('update turns set extract=? where id=?',(str(v['extract'])[:20000],int(v['turn'])));db.commit();return
+ if background is None or background[0]==store.current:send(v)
+def staging(paths,room,tokens):
+ """Prepares attached files away from the main thread. Nothing is read by a model here."""
+ for (source,name,temp),token in zip(paths,tokens):
+  card=None
+  try:
+   card=attachments.stage(source,name)
+   def keep(card=card):
+    if store.db.execute('select 1 from rooms where id=?',(room,)).fetchone() is None:raise ValueError('That chat no longer exists.')
+    store.stage(room,card)
+   onmain(keep)
+   AppHelper.callAfter(lambda token=token,card=card:send({'prepared':token,'room':room,'id':card['id'],'staged':store.staged()}))
+  except Exception as e:
+   if card and not any(c['id']==card['id'] for c in onmain(lambda:store.staged(room))):(attachments.DRAFTS/pathlib.Path(card['file']).name).unlink(missing_ok=True)
+   message=str(e) if isinstance(e,(attachments.Refused,ValueError)) else 'There is not enough free disk space to attach this file.' if store.diskfull(e) else 'This file could not be prepared.'
+   AppHelper.callAfter(lambda token=token,message=message:send({'prepareFailed':token,'error':message}))
+  finally:
+   if temp:pathlib.Path(source).unlink(missing_ok=True)
+def run(p,i,payload):
+ result={'answer':'Stopped or interrupted.'};partial='';complete=False
+ try:
+  p.stdin.write(json.dumps(payload[:3])+'\n');p.stdin.close()
+  next_save=0
+  for line in p.stdout:
+   lastline[0]=time.monotonic()
+   # A line that is not a JSON object (the last line cut off by Stop, a stray print) is skipped, as coordinator.py
+   # does with its own worker. It must not throw away the reply received so far.
+   try:v=json.loads(line)
+   except ValueError:continue
+   if not isinstance(v,dict):continue
+   if isinstance(v.get('answer'),str):
+    result=v;partial='';complete=True
+    if not isinstance(v.get('files'),list) or not all(isinstance(f,str) for f in v['files']):result['files']=[]
+   elif 'answer' not in v and not complete:
+    if 'stream' in v and not isinstance(v['stream'],str):continue
+    if v.get('stream'):v['stream']=store.streamed(v['stream'])
+    partial=v.get('stream') or partial
+    save=bool(v.get('stream')) and lastline[0]>=next_save
+    if save:next_save=lastline[0]+1
+    AppHelper.callAfter(progress,v,p,i,save)
+  try:p.wait(timeout=10)
+  except subprocess.TimeoutExpired:
+   # Its output has ended but the process has not. What it said is kept, and it is not left holding the model.
+   try:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
+   except (OSError,subprocess.TimeoutExpired):pass
+  if isinstance(payload[1],str) and len(payload)>3 and payload[3]=='temp':pathlib.Path(payload[1]).unlink(missing_ok=True)
+ except Exception:
+  if not complete:result={'answer':'Worker failed. Retry with a shorter request.'}
+ if partial:result={'answer':partial+'\n\n*Stopped before this answer was finished.*'}
+ result['_rc']=p.returncode
+ AppHelper.callAfter(finish,p,i,result)
+class Controller(A.NSObject, protocols=[objc.protocolNamed('WKScriptMessageHandler'),objc.protocolNamed('WKNavigationDelegate')]):
+ def userContentController_didReceiveScriptMessage_(self,c,msg):
+  if not msg.frameInfo().isMainFrame():return
+  # An error in one action must not close the app and take unsaved work with it.
+  x=None
+  try:
+   x=json.loads(msg.body())
+   if isinstance(x,dict):x.pop('_stored',None)
+   self.act(x)
+   if talk and store.current!=talk['room']:talkstop('moved')
+  except Exception as e:
+   traceback.print_exc();db.rollback()
+   if isinstance(x,dict) and x.get('action')=='ask':
+    if '_stored' not in x:
+     return send({'notice':'Could not send. '+(store.FULL+' Your message is still in the box.' if store.diskfull(e) else 'Check your attachments and try again.'),'keep':x.get('q',''),'retryEdit':x.get('replace'),'retryRoom':x.get('room')})
+    if not job:
+     db.execute('update turns set response=? where id=? and response is null',('The model could not start. Try regenerating this answer.',x['_stored']))
+     db.commit();history()
+    return send({'notice':'Your message was saved. Check the chat before retrying.'})
+   if isinstance(x,dict) and x.get('action')=='promptSave':
+    return send({'promptResult':x.get('request'),'promptError':'Could not save this prompt. Check available storage and try again.'})
+   send({'notice':'That was not saved. '+store.FULL if store.diskfull(e) else 'That did not work ('+type(e).__name__+').'})
+ @objc.python_method
+ def act(self,x):
+  global job,voice
+  action=x.get('action')
+  if action=='typing':
+   room=x.get('id')
+   if type(room) is int and room==store.current and isinstance(x.get('text'),str):
+    typed[room]=x['text'][:12000]
+   return
+  if action=='load':
+   global said_boot
+   history()
+   if not said_boot:
+    said_boot=True
+    if boot['loop']:send({'safeOffer':1})
+    elif boot['abnormal']:send({'notice':'DENBOX AI did not close normally last time. Your chats are saved.'})
+    if boot['safe']:send({'safeMode':1})
+    if set_aside and hub.active() and not store.prefs.get('setup.done'):store.setting('setup.done','1')   # the history is new, the owner is not: a model is already chosen
+    if not store.prefs.get('setup.done') and (health.bundle() or not hub.active()):send({'firstRun':1})
+    if set_aside:send({'setAside':set_aside})
+    if restored:send({'restored':restored})
+    if removed:send({'removed':removed})
+  elif action=='health':diagnose(x)
+  elif action=='models':modelhub(x)
+  elif action=="copy":
+   board=A.NSPasteboard.generalPasteboard();board.clearContents();board.setString_forType_(x["text"],A.NSPasteboardTypeString)
+   # Read it back, so "Copied" is only said when the clipboard really holds the exact address.
+   same=board.stringForType_(A.NSPasteboardTypeString)==x["text"]
+   send({"notice":"Copied" if same else "Copying did not work. Select the address and copy it yourself.","copied":x["text"] if same else ''})
+  elif action=='supportlink':
+   try:
+    url=donations.link_for(x.get('kind'),x.get('amount'))
+    A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.URLWithString_(url));send({'supportOpened':x.get('kind')})
+   except Exception as e:send({'notice':str(e)})
+  elif action=='dev':
+   if x.get('op')=='choose' or x.get('op')=='reveal' and dev.root:folders(x)
+   else:dev.handle(x)
+  elif action=='agent':dev.answer(x.get('id'),lambda:agentask(x),{})
+  elif action=='tools':tools(x)
+  elif action=='knowledge':
+   if x.get('op')=='search':threading.Thread(target=dev.answer,args=(x.get('id'),lambda:knowledge(x),{}),daemon=True).start()
+   else:dev.answer(x.get('id'),lambda:knowledge(x),{})
+  elif action=='hands':hands(x)
+  elif action=='close':window.performClose_(None)
+  elif action=='stop':stop()
+  elif action=='voice':
+   if voice and voice.poll() is None:voice.terminate();voice=None
+   else:
+    if talk:return send({'notice':'End voice chat first.'})
+    saying(x['text'])
+  elif action=='talk':
+   op=x['op']
+   if op=='start':talkstart()
+   elif op=='stop':talkstop()
+   elif op=='done':
+    if talk:talk['live'].done()
+   elif op=='interrupt':
+    if voice and voice.poll() is None:voice.terminate()
+   elif op=='voices':send({'talk':{'voices':speech['voices']()}})
+   elif op=='sample' and not talk:
+    if voice and voice.poll() is None:voice.terminate()
+    saying('This is how answers will sound.')
+  elif action=='about':threading.Thread(target=about,daemon=True).start()
+  elif action=='openData':A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.fileURLWithPath_(str(pathlib.Path('.').resolve())))
+  elif action=='saveText':
+   panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('Answer.md')
+   if panel.runModal()==A.NSModalResponseOK:
+    try:store.save_export(panel.URL().path(),str(x['text']))
+    except OSError:return send({'notice':'Could not save the answer. Check free space and choose a writable folder.'})
+    send({'notice':'Saved'})
+  elif action=='donate':
+   w=donation(x.get('id'))
+   if w:send({'donate':w})
+  elif action=='backupMake' and not job:
+   panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('DENBOX backup %s.zip'%time.strftime('%Y-%m-%d'));panel.setAllowedFileTypes_(['zip'])
+   if panel.runModal()==A.NSModalResponseOK:
+    dest=panel.URL().path();snap=pathlib.Path('.backup-history.db');snap.unlink(missing_ok=True)
+    try:
+     c=sqlite3.connect(snap);db.backup(c);c.close()   # a consistent copy of the open history, taken here on the main thread
+    except (sqlite3.Error,OSError):
+     snap.unlink(missing_ok=True);return send({'notice':'Could not read the chat database for the backup. No file was written.'})
+    send({'backupBusy':1})
+    def work():
+     try:
+      r=backup.make(dest,VERSION,history=lambda p:shutil.copyfile(snap,p))
+      emit({'backupBusy':0,'notice':'Backup saved: %d chat(s), %d message(s), %d file(s), %.1f MB. AI models and passwords are not included.'%(r['chats'],r['messages'],len(r['files']),r['bytes']/1e6)})
+     except backup.BackupError as e:emit({'backupBusy':0,'notice':str(e)})
+     except Exception:traceback.print_exc();emit({'backupBusy':0,'notice':'The backup failed. No file was written.'})
+     finally:snap.unlink(missing_ok=True)
+    threading.Thread(target=work,daemon=True).start()
+  elif action=='backupRestore' and not job and not chatting():
+   panel=A.NSOpenPanel.openPanel();panel.setAllowedFileTypes_(['zip'])
+   if panel.runModal()==A.NSModalResponseOK:
+    src=panel.URL().path();send({'backupBusy':1})
+    def work():
+     try:emit({'backupBusy':0,'restoreCheck':backup.stage(src)})
+     except backup.BackupError as e:emit({'backupBusy':0,'notice':str(e)})
+     except Exception:traceback.print_exc();backup.discard();emit({'backupBusy':0,'notice':'The backup could not be checked. Nothing was changed.'})
+    threading.Thread(target=work,daemon=True).start()
+  elif action=='restoreConfirm':
+   try:backup.confirm()
+   except OSError:return send({'notice':'The checked backup is no longer there. Choose it again. Nothing was changed.'})
+   reopen('The backup is ready. Quit DENBOX AI and open it again to finish restoring.')
+  elif action=='restoreCancel':backup.discard();send({'notice':'Restore cancelled. Nothing was changed.'})
+  elif action=='removeInfo':send({'removeInfo':backup.removable()})
+  elif action=='removeConfirm':
+   if job:return send({'notice':'Finish or stop the current task first. Nothing was removed.'})
+   try:backup.schedule_removal(x.get('groups'))
+   except ValueError as e:return send({'notice':str(e)+' Nothing was removed.'})
+   except OSError:return send({'notice':'The request could not be saved, so nothing will be removed.'})
+   reopen('Quit DENBOX AI and open it again to finish removing the data you chose.')
+  elif action=='exportChats' and not job:
+   panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('DENBOX chats.json')
+   if panel.runModal()==A.NSModalResponseOK:
+    data=store.export([int(v) for v in x['ids']] if 'ids' in x else None)
+    if not data['chats']:return send({'notice':'No saved chats to export. No file was written.'})
+    try:store.save_export(panel.URL().path(),json.dumps(data,indent=1,ensure_ascii=False))
+    except OSError:return send({'notice':'Could not save the export. Check free space and choose a writable folder.'})
+    send({'notice':'Exported %d chat(s). Only current messages are included. Files and drafts stay on this Mac.'%len(data['chats'])})
+  elif action=='importChats' and not job and not chatting():
+   panel=A.NSOpenPanel.openPanel();panel.setAllowedFileTypes_(['json'])
+   if panel.runModal()==A.NSModalResponseOK:
+    f=pathlib.Path(panel.URL().path())
+    try:
+     if f.stat().st_size>100000000:raise ValueError('That file is over 100 MB.')
+     n=store.load(json.loads(f.read_text(encoding='utf-8-sig')));history();send({'notice':'Imported %d chat(s)'%n})
+    except sqlite3.Error:send({'notice':'The chat database could not save the import. Nothing was imported.'})
+    except RecursionError:send({'notice':'The JSON is nested too deeply. Nothing was imported.'})
+    except (ValueError,OSError) as e:send({'notice':'Not a readable chat export' if isinstance(e,(json.JSONDecodeError,UnicodeDecodeError,OSError)) else str(e)})
+  elif action=='exportChat' and not job:
+   html=x.get('format')=='html'
+   panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_('Conversation.html' if html else 'Conversation.md')
+   if panel.runModal()==A.NSModalResponseOK:
+    try:store.save_export(panel.URL().path(),store.transcript(int(x.get('id',store.current)),html))
+    except OSError:return send({'notice':'Could not save the conversation. Check free space and choose a writable folder.'})
+    send({'notice':'Saved the conversation as '+('HTML' if html else 'Markdown')+'.'})
+  elif action=='link' and x['href'].startswith(('https://doi.org/','https://en.wikipedia.org/')):
+   A.NSWorkspace.sharedWorkspace().openURL_(A.NSURL.URLWithString_(x['href']))
+  elif action=='schedule':
+   try:
+    if x['op']=='save':plans.save(x)
+    elif x['op']=='switch':plans.switch(int(x['id']),x['on'])
+    elif x['op']=='remove':plans.remove(int(x['id']))
+    elif x['op']=='run':
+     if job or agent.busy():return send({'notice':'The model is busy. Try again when it has finished.'})
+     perform(plans.get(int(x['id'])),True)
+   except ValueError as e:send({'notice':str(e)})
+   send({'schedules':plans.view()})
+  elif action in ('editFile','compareFiles'):
+   f=artifact(x['name']);words=runpy.run_path('compare.py')
+   try:
+    if action=='editFile':
+     if not f or f.suffix not in words['EDITABLE'] or f.stat().st_size>1000000:raise ValueError('This file cannot be edited here.')
+     send({'edit':dict(name=x['name'],text=f.read_bytes().decode('utf-8'))})
+    else:
+     g=artifact(x['with'])
+     if not f or not g:raise ValueError('One of these files is no longer there.')
+     send({'difference':dict(old=x['name'],new=x['with'],text=words['compare'](f,g))})
+   except Exception as e:send({'notice':str(e) if type(e) is ValueError else 'This file could not be read as text.'})
+  elif action=='saveEdit':
+   f=artifact(x['name']);body=str(x['text'])
+   if not idle() or db.execute('select 1 from turns where room=? and response is null',(store.current,)).fetchone():return send({'notice':'Wait for the answer in this chat, then save again.'})
+   if not f or f.suffix not in ('.txt','.md','.csv','.json','.tex','.html') or len(body)>1000000:return send({'notice':'This file cannot be saved here.'})
+   if f.suffix=='.json':
+    try:json.loads(body)
+    except ValueError as e:return send({'notice':'Not saved. The JSON has a mistake: '+str(e)})
+   i=store.insert('My edited version of '+x['name'],kind='edit');name='Harbor-%d%s'%(i,f.suffix)
+   with open(pathlib.Path('artifacts')/name,'x',encoding='utf-8',newline='') as out:out.write(body)
+   fence='`'*max(3,1+max([len(m) for m in __import__('re').findall('`+',body)] or [0]))
+   db.execute('update turns set response=?,files=? where id=?',('Saved as a new version. '+x['name']+' is unchanged.\n\n'+fence+'\n'+body[:2500]+('\n…' if len(body)>2500 else '')+'\n'+fence,json.dumps([name]),i));db.commit();send({'savedEdit':name});history()
+  elif action=='web':
+   if job:return send({'notice':'The model is busy. Try again when it has finished.'})
+   if caseenv().get('HARBOR_CASE'):return send({'notice':'Web pages are not read inside a legal case, to keep the case private. Use a normal chat.'})
+   pages_=runpy.run_path('webpage.py')
+   try:url=pages_['address'](x['url'])[0]
+   except pages_['Refused'] as e:return send({'notice':str(e)})
+   i=store.insert('Read web page '+url,kind='import');history();launch('webpage.py',i,[i,url],dict(os.environ))
+  elif action=='trashFile' and idle():
+   f=artifact(x['name'])
+   if f:
+    try:trash(f)
+    except Problem as e:return send({'notice':str(e)})
+    store.unlist(x['name']);history();send({'library':store.library()});send({'notice':'Moved to the macOS Trash'})
+  elif action in ('show','preview','export'):
+   n=x['name']
+   f=artifact(n)
+   if not f:return
+   if action=='export':
+    panel=A.NSSavePanel.savePanel();panel.setNameFieldStringValue_(n)
+    if panel.runModal()==A.NSModalResponseOK:
+     try:shutil.copyfile(f,panel.URL().path())
+     except OSError:return send({'notice':'Could not save the file. Check free space and choose a writable folder.'})
+   elif action=='show':A.NSWorkspace.sharedWorkspace().selectFile_inFileViewerRootedAtPath_(str(f.absolute()),'')
+   elif f.suffix=='.zip':
+    send({'notice':'ZIP archive ready. Use Export to save it.'})
+   elif f.suffix in [".docx",".xlsx",".pptx",".pdf"]:
+    send({"name":n,"url":"data:text/html;base64,"+base64.b64encode(runpy.run_path("preview.py")["preview"](f)).decode()})
+   elif f.suffix=='.html':send({'name':n,'url':'denbox-page://chat/'+n})
+   elif f.stat().st_size<30000000 and f.suffix in ['.pdf','.png','.wav','.m4a','.mp4','.txt','.md','.json','.csv','.tex']:
+    send({'name':n,'url':'data:'+('text/plain' if f.suffix in ('.json','.csv','.md','.tex') else mimetypes.guess_type(n)[0])+';base64,'+base64.b64encode(f.read_bytes()).decode()})
+  elif action=='stage' or action=='stageData':
+   if caseenv().get('HARBOR_CASE'):return send({'notice':'In a legal case, use Attach evidence. Files are added to the case as evidence.'})
+   room=store.current;tokens=[str(t)[:40] for t in x.get('tokens',[])]
+   if action=='stageData' and x.get('room') is not None and x['room']!=room:return send({'prepareFailed':tokens,'error':'You moved to another chat before this file was ready. Drop it again here.'})
+   if len(store.staged())+len(tokens)>attachments.MAX_FILES:return send({'prepareFailed':tokens,'error':'A message can have up to 10 attachments.'})
+   if action=='stage':
+    panel=A.NSOpenPanel.openPanel();panel.setAllowsMultipleSelection_(True);panel.setAllowedFileTypes_(sorted(e[1:] for e in attachments.ALLOWED))
+    if panel.runModal()!=A.NSModalResponseOK:return
+    picked=[pathlib.Path(u.path()) for u in panel.URLs()][:attachments.MAX_FILES-len(store.staged())]
+    tokens=['p%d-%s'%(n,uuid.uuid4().hex[:8]) for n in range(len(picked))]
+    send({'preparing':[[t,f.name,room] for t,f in zip(tokens,picked)]})
+    paths=[(f,f.name,False) for f in picked]
+   else:
+    name=pathlib.Path(str(x.get('name') or 'pasted.png')).name[:160]
+    data=str(x.get('data',''))
+    if len(data)>28000000:return send({'prepareFailed':tokens,'error':'Dropped and pasted files can be up to 20 MB. Use Attach for larger files.'})
+    attachments.DRAFTS.mkdir(mode=0o700,exist_ok=True)
+    try:raw=base64.b64decode(data,validate=True)
+    except ValueError:return send({'prepareFailed':tokens,'error':'This file could not be read.'})
+    with tempfile.NamedTemporaryFile(dir=attachments.DRAFTS,prefix='in-',suffix=pathlib.Path(name).suffix.lower()[:12],delete=False) as tmp:tmp.write(raw)
+    paths=[(tmp.name,name,True)]
+   threading.Thread(target=staging,args=(paths,room,tokens),daemon=True).start()
+  elif action=='unstage':
+   room=x.get('room',store.current)
+   if type(room) is not int or room<=0:return
+   card=store.unstage(str(x.get('id')),room)
+   if card:(attachments.DRAFTS/pathlib.Path(card['file']).name).unlink(missing_ok=True)
+   send({'staged':store.staged()})
+  elif action in ('import','drop') and background:send({'notice':'“%s” is using the model. Attach the file when it has finished.'%background[1]})
+  elif action in ('import','drop') and agent.busy():send({'notice':'The agent is using the model. Stop it or wait for it to finish.'})
+  elif action in ('import','drop') and not job:
+   valid=['txt','md','csv','pdf','docx','xlsx','pptx','wav','m4a','mp3','aiff','mp4','mov','png','jpg','jpeg','webp']
+   if action=='import':
+    panel=A.NSOpenPanel.openPanel();panel.setAllowedFileTypes_(valid)
+    if panel.runModal()!=A.NSModalResponseOK:return
+    f=pathlib.Path(panel.URL().path())
+   else:
+    ext=pathlib.Path(x['name']).suffix.lower()
+    if ext[1:] not in valid or len(x['data'])>28000000:return send({'notice':'Unsupported file or over 20 MB'})
+    pathlib.Path('imports').mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir='imports',suffix=ext,delete=False) as tmp:
+     tmp.write(base64.b64decode(x['data'],validate=True))
+     f=pathlib.Path(tmp.name)
+   display=pathlib.Path(str(x.get('name') or f.name)).name[:120] if action=='drop' else f.name
+   cool();i=store.insert("Read "+display,kind="import");db.commit();history()
+   job=subprocess.Popen([sys.executable,'-I','importfile.py'],env=caseenv(),stdin=-1,stdout=-1,text=True,start_new_session=True)
+   threading.Thread(target=run,args=(job,i,[i,str(f),display,'temp' if action=='drop' else 'keep']),daemon=True).start()
+  elif action=='ask':
+   def retry(message,**extra):
+    # Only what the owner typed is given back to the message box. Regenerate, Try again and Answer again with send the
+    # earlier question with `replace`; giving that back as an edit made the next message replace the earlier one (0.13).
+    typed_=not x.get('replace') or x.get('edit')
+    send(dict(notice=message,**(dict(keep=x.get('q',''),retryRoom=x.get('room'),retryEdit=x.get('replace')) if typed_ else {}),**extra))
+   if job:return retry('“%s” is using the model. Open its chat to stop it, or wait.'%background[1]) if background else None
+   if agent.busy():return retry('The agent is using the model. Stop it or wait for it to finish.')
+   q=str(x.get('q','')).strip()[:12000];wanted=[str(v) for v in x.get('files') or []]
+   if x.get('room') is not None and x['room']!=store.current:return retry('That message belonged to another chat, so it was not sent.')
+   cards={c['id']:c for c in store.staged()};chosen=[cards[v] for v in wanted if v in cards]
+   if len(chosen)!=len(wanted) or len(set(wanted))!=len(wanted):return retry('An attachment is no longer there. Check the message and send again.')
+   if chosen and caseenv().get('HARBOR_CASE'):return retry('In a legal case, use Attach evidence.')
+   if not q and not chosen and not x.get('replace'):return
+   model=hub.active()
+   if x.get('model') is not None:
+    # Answer again with another model: one answer, the app-wide choice is not changed. Only a model on this Mac that passed its test.
+    other=hub.installed().get(x['model']) if isinstance(x['model'],str) else None
+    if not x.get('replace') or not other or other.get('state')!='READY' or other.get('runtime')=='cloud':return retry('That model is no longer ready on this Mac, so nothing was asked. Check it in Preferences, Models.')
+    model=dict(other,key=x['model'])
+   if not model:return retry('Choose an AI model first: Preferences, Models.',needModel=1)
+   helper=store.assistant(db.execute('select assistant from rooms where id=?',(store.current,)).fetchone()[0])
+   if helper and helper['docs'] is None:return retry('The settings of the assistant “%s” are damaged, so it did not answer. Open Preferences, Assistants, choose its documents again and save.'%helper['name'])
+   # An assistant with documents always answers from them (and only them); otherwise the Knowledge switch decides.
+   useknow=(bool(helper and helper['docs']) or store.prefs.get('knowledge')=='1') and not caseenv().get('HARBOR_CASE')
+   if useknow and model['runtime']=='cloud':return retry(('This assistant answers from your documents, and they stay on this Mac. Choose a model on this Mac in Preferences, Models.' if helper and helper['docs'] else 'Knowledge answers stay on this Mac. Switch Knowledge off below the message box, or choose a model on this Mac in Preferences, Models.'),needModel=1)
+   if model['runtime']=='cloud' and caseenv().get('HARBOR_CASE'):return retry('Legal cases stay on this Mac, so cloud answers are not used here. Choose a model on this Mac in Preferences, Models.',needModel=1)
+   if model['runtime']=='cloud' and (store.prefs.get('cloud.consent')!='1' or not hubvault.get('huggingface')):return retry('Cloud answers are not set up. Open Preferences, Models.',needModel=1)
+   skill=''
+   if x.get('skill'):
+    try:skill=extend.skill(x['skill'])['text']
+    except Trouble as e:return retry(str(e))
+   origin=store.current
+   temporary=db.execute('select temp from rooms where id=?',(origin,)).fetchone()[0]
+   reused=[]
+   if x.get('replace'):
+    original=db.execute('select attached from turns where id=? and room=? and active=1',(int(x['replace']),origin)).fetchone()
+    if not original:return retry('That message changed. Open the version you want and try again.')
+    if not chosen:reused=[a for a in store.records(original[0]) if isinstance(a,dict)]
+   if not q and not chosen and not reused:return
+   slot=store.replacing(x['replace']) if x.get('replace') else None
+   past=store.past(slot)
+   instructions=db.execute('select instructions from rooms where id=?',(store.current,)).fetchone()[0]
+   if helper:instructions=('You are the owner\'s assistant named "%s". Its instructions, written by the owner:\n%s'%(helper['name'],helper['instructions'] or '(none)'))+('\nFor this chat also: '+instructions if instructions else '')
+   env=caseenv({**tuned(),'HARBOR_INSTRUCTIONS':instructions,'HARBOR_MEMORY':json.dumps(store.notes()),'HARBOR_STYLE':STYLES.get(x.get('style'),''),'HARBOR_SKILL':skill,**({'HARBOR_KNOWLEDGE':'1'} if useknow else {}),**({'HARBOR_KNOWLEDGE_DOCS':json.dumps(helper['docs'])} if useknow and helper and helper['docs'] else {}),**({'HARBOR_VARY':'1'} if x.get('replace') else {}),**({'HARBOR_MODEL':json.dumps({k:model.get(k) for k in ('key','runtime','path','kind','repo','commit')})} if x.get('model') is not None else {})})
+   if model['runtime']=='cloud':env['HARBOR_CLOUD_TOKEN']=hubvault.get('huggingface') or ''
+   i,attached=store.submit(q,slot,chosen,reused,attachments.DRAFTS,staged_room=store.current if temporary else origin)
+   answered_by[i]=str(model.get('repo') or model.get('model') or model.get('key') or '').split('/')[-1][:80]
+   x['_stored']=i
+   # Only a committed message supersedes pending input. Regeneration has no composer room.
+   if type(x.get('room')) is int:typed.pop(x['room'],None)
+   if attached:
+    env['HARBOR_ATTACH']=json.dumps([dict(path='artifacts/'+a['file'],name=a['name'],kind=a['kind']) for a in attached])
+   history()
+   # Files, search, sums and deep thinking take the normal route, after the voice model has been unloaded.
+   if talk and not attached and not useknow and warm and warm.poll() is None and x.get('style')=='Spoken' and not skill and not caseenv().get('HARBOR_CASE') and speech['plain'](q):
+    job=warm;threading.Thread(target=converse,args=(job,i,dict(q=q,past=past,instructions=instructions,notes=store.notes())),daemon=True).start();return
+   cool()
+   job=subprocess.Popen([sys.executable,'-I','coordinator.py'],env=env,stdin=-1,stdout=-1,text=True,start_new_session=True)
+   if env['HARBOR_POWER']=='Maximum performance':perf.awake(job.pid)
+   threading.Thread(target=run,args=(job,i,[i,q,past]),daemon=True).start()
+  elif idle() or action in ('pref','find','draft','memory','memoryAdd','memoryUpdate','memoryDelete','library','prompts','promptSave','promptDelete','promptHistory','promptRestore','feedback','assistantSave','assistantDelete','versions'):
+   if action=='promptSave' and x.get('id') and not db.execute('select 1 from prompts where id=?',(x['id'],)).fetchone():
+    return send({'promptResult':x.get('request'),'promptError':'This prompt was removed. Save again to make a new copy.','missingPrompt':True})
+   result=store.manage(x)
+   if action not in ('pref','find','draft','library','feedback'):agent.sweep(store.runs())
+   if action=='feedback':result['feedbackRoom']=store.current
+   if action=='promptSave' and 'request' in x:result['promptResult']=x['request']
+   if action=='draft':typed.pop(x['id'],None)
+   if result:send(result)
+ def menuCommand_(self,item):view.evaluateJavaScript_completionHandler_(item.representedObject(),None)
+ def applicationShouldTerminateAfterLastWindowClosed_(self,a):return True
+ def applicationShouldTerminate_(self,a):return A.NSTerminateNow if leave() else A.NSTerminateCancel
+ def windowShouldClose_(self,w):return leave()
+ def windowDidBecomeKey_(self,n):view.evaluateJavaScript_completionHandler_("window.receive&&receive({focus:1})",None)
+ def applicationWillTerminate_(self,n):
+  if typed:
+   try:
+    for room,text in typed.items():
+     db.execute('update rooms set draft=? where id=? and temp=0',(text,room))
+    db.commit();typed.clear()
+   except Exception:
+    traceback.print_exc();db.rollback()
+  health.end();quitting.set();talkstop();agent.stop();webwin.close();appwin.close();stop();knowstop();cool();dev.shut()
+  if voice and voice.poll() is None:voice.terminate()
+  store.current=-1;store.drop_temporary();db.commit();db.close()
+ def windowWillClose_(self,n):stop();app.terminate_(None)
+app=A.NSApplication.sharedApplication()
+app.setActivationPolicy_(0)
+delegate=Controller.alloc().init();app.setDelegate_(delegate)
+window=A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(((0,0),(1230,790)),15,2,False)
+window.setReleasedWhenClosed_(False);window.setDelegate_(delegate);window.setTitle_('DENBOX AI');window.center();window.setMinSize_((760,540));window.setFrameAutosaveName_('HarborStudio');app.setApplicationIconImage_(A.NSImage.alloc().initWithContentsOfFile_(str(pathlib.Path('Harbor.icns').absolute())))
+config=W.WKWebViewConfiguration.new();config.preferences().respondsToSelector_('setTabFocusesLinks:') and config.preferences().setTabFocusesLinks_(True);pages=Pages.alloc().init();config.setURLSchemeHandler_forURLScheme_(pages,'denbox-page');config.userContentController().addScriptMessageHandler_name_(delegate,'bridge')
+view=W.WKWebView.alloc().initWithFrame_configuration_(window.contentView().bounds(),config)
+window.setContentView_(view)
+def policyReady(rules,error):
+ if rules:
+  config.userContentController().addContentRuleList_(rules)
+  view.loadHTMLString_baseURL_(open('built.html').read(),None)
+ else:view.loadHTMLString_baseURL_('<h2>Could not initialize offline preview protection.</h2>',None)
+W.WKContentRuleListStore.defaultStore().compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler_('HarborOffline',json.dumps([{'trigger':{'url-filter':'^https?://'},'action':{'type':'block'}}]),policyReady)
+menu=A.NSMenu.new()
+def command(menu,name,script,key,shift=False):
+ item=menu.addItemWithTitle_action_keyEquivalent_(name,'menuCommand:',key);item.setTarget_(delegate);item.setRepresentedObject_(script)
+ if shift:item.setKeyEquivalentModifierMask_(A.NSEventModifierFlagCommand|A.NSEventModifierFlagShift)
+for title,items in [('DENBOX AI',[('Quit DENBOX AI','terminate:','q')]),('File',[]),('Chat',[]),('Edit',[('Undo','undo:','z'),('Redo','redo:','Z'),('Copy','copy:','c'),('Cut','cut:','x'),('Paste','paste:','v'),('Select All','selectAll:','a')])]:
+ sub=A.NSMenu.alloc().initWithTitle_(title)
+ if title=='DENBOX AI':command(sub,'Settings…','settings()',',')
+ if title=='File':
+  for name,script,key,shift in [('Open Folder…','chooseFolder()','o',False),('Go to File…','dev.on?quickOpen():codeMode(true)','p',False),('Save','dev.on&&save()','s',False),('Show or Hide Terminal','dev.on?toggleTerm():codeMode(true).then(newTerm)','j',False),('Close','closeFront()','w',False)]:command(sub,name,script,key,shift)
+ if title=='Chat':
+  for name,script,key,shift in [('New Chat','newChat()','n',False),('New Temporary Chat',"newChat('',true)",'n',True),('Find','searchChats()','f',False),('Commands','palette()','k',False),('Show or Hide Sidebar','toggleLeft()','b',False)]:command(sub,name,script,key,shift)
+ for n,s,k in items:sub.addItemWithTitle_action_keyEquivalent_(n,s,k)
+ item=A.NSMenuItem.new();menu.addItem_(item);item.setSubmenu_(sub)
+app.setMainMenu_(menu);AppHelper.callLater(20,tick);__import__('shutil').rmtree('watching',ignore_errors=True);heartbeat();threading.Thread(target=watchdog,daemon=True).start();window.makeKeyAndOrderFront_(None);app.activateIgnoringOtherApps_(True)
+def ended_by_signal(number,frame=None):
+ """A terminate signal (kill, a forced log-out, an updater) ends the app the way Quit does: text typed a moment ago
+ is saved, temporary chats are removed and the ending counts as clean. No question is asked, because nobody may be
+ there to answer and the system ends the app shortly afterwards anyway."""
+ global leaving
+ leaving=True;app.terminate_(None)
+from PyObjCTools import MachSignals
+MachSignals.signal(signal.SIGTERM,ended_by_signal)
+AppHelper.runEventLoop()

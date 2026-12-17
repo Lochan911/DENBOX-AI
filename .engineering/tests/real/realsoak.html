@@ -1,0 +1,41 @@
+<script>
+// REAL MODEL soak: many turns in one window, with Stop in the middle of some answers and a small attachment on others.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(100)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,600)])
+ const state=()=>composerBox.dataset.state
+ const [rounds,pause]=String(REQUEST_HERE).split(',').map(Number)   // rounds, and the wait after each round in ms (time for a memory reading)
+ const times=[];let wrong=[],stops=0,stopFail=[],attached=0
+ try{
+  await until(()=>all.length,'load',30000);setPref('motion','Reduced')
+  post('error',{text:'ROUND 0 started'});await wait(pause||2500)
+  for(let k=1;k<=rounds;k++){
+   let last=rows.length?rows.at(-1)[0]:0,t=Date.now();const added=()=>rows.length&&rows.at(-1)[0]!==last   // the window keeps the latest 36 turns, so the count stops growing
+   if(k%5===0){
+    // Stop in the middle of a long answer, then make sure the app is ready again.
+    fill('Write about 500 words on how harbours are dredged.');await until(()=>state()==='READY','ready');go.click()
+    await until(()=>busy&&stream&&stream.innerText.length>120,'long answer started in round '+k,180000)
+    go.click();await until(()=>!busy&&added()&&rows.at(-1)[2]!==null,'stopped in round '+k,60000);stops++
+    if(!/Stopped before this answer was finished/.test(rows.at(-1)[2]))stopFail.push(k+': '+rows.at(-1)[2].slice(-80))
+   }else{
+    const a=100+k*7,b=k%7===0
+    if(b){addFiles([new File(['Synthetic note '+k+': the crate number is '+a+'.'],'note-'+k+'.txt')]);await until(()=>staged.length===1&&state()!=='PREPARING','file prepared',60000);attached++}
+    fill(b?'What crate number does the attached note give? Reply with the number only.':'What is '+(a-1)+' plus 1? Reply with the number only.')
+    await until(()=>state()==='READY','ready');go.click()
+    await until(()=>added()&&rows.at(-1)[2]!==null&&!busy,'answer in round '+k,300000)
+    if(!new RegExp('\\b'+a+'\\b').test(rows.at(-1)[2]))wrong.push(k+': '+rows.at(-1)[2].slice(0,80))
+    times.push((Date.now()-t)/1000)
+   }
+   post('error',{text:'ROUND '+k+' done in '+((Date.now()-t)/1000).toFixed(1)+' s'});await wait(pause||2500)
+  }
+  const half=times.length>>1,avg=a=>(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)
+  post('error',{text:'INFO answer time: first half '+avg(times.slice(0,half))+' s, second half '+avg(times.slice(half))+' s, slowest '+Math.max(...times).toFixed(1)+' s'})
+  check('all '+times.length+' asked answers are correct',!wrong.length,wrong.join(' | '))
+  check(stops+' answers stopped in the middle each end marked as stopped, and the next question works',!stopFail.length,stopFail.join(' | '))
+  check('answers did not slow down (second half under 1.5 times the first)',+avg(times.slice(half))<1.5*avg(times.slice(0,half)),avg(times.slice(0,half))+' then '+avg(times.slice(half)))
+  check('the window shows the latest turns and offers the earlier ones',rounds<=36?rows.length===rounds:rows.length===36&&[...thread.querySelectorAll('button')].some(b=>/Load earlier messages/.test(b.textContent+b.getAttribute('aria-label'))),rows.length)
+ }catch(e){check('script',false,e.message+' | state '+composerBox.dataset.state+' turns '+rows.length)}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

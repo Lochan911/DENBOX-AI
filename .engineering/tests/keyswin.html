@@ -1,0 +1,62 @@
+<script>
+// A keyboard-only pass through the real window with a stand-in engine. Every key below is a real key event
+// delivered to the synthetic window by the test harness; the pointer is never used.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=15000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(50)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,700)])
+ const info=t=>post('error',{text:'INFO '+t})
+ const SHIFT=1<<17,CMD=1<<20,CODE={'\t':48,'\r':36,'\x1b':53,' ':49,down:125,up:126},CHAR={down:'',up:''}
+ const press=async(k,flags=0,n=1)=>{for(let i=0;i<n;i++){post('harness',{keys:[[CHAR[k]||k,CODE[k]??0,flags]]});await wait(90)}}
+ const type=async s=>{post('harness',{keys:[...s].map(c=>[c,CODE[c]??0,0])});await wait(150+s.length*15)}
+ const name=e=>!e||e===document.body?'(nothing)':(e.getAttribute('aria-label')||e.title||e.placeholder||e.textContent.trim().slice(0,30)||e.id||'')
+ const where=()=>{let e=document.activeElement;return e===document.body?'(nothing)':e.tagName.toLowerCase()+':'+name(e)}
+ const ring=()=>{let e=document.activeElement,s=getComputedStyle(e),box=e.closest('#composerBox');return parseFloat(s.outlineWidth)>=2&&s.outlineStyle!=='none'||s.boxShadow!=='none'||!!box&&getComputedStyle(box).boxShadow!=='none'}
+ try{
+  await until(()=>all.length,'load');setPref('motion','Reduced');await wait(500)
+  check('at start the message box has the keyboard',document.activeElement===q,where())
+  post('harness',{activate:1});await wait(700)   // the test window comes to the front so that WebKit draws focus styles; nothing else is touched
+  // 1. Tab through the whole window and back
+  let seen=[],unnamed=[],noring=[],rings=new Set()
+  for(let i=0;i<70;i++){await press('\t');let w=where();if(seen.length&&w===seen[0])break;seen.push(w);if(!name(document.activeElement))unnamed.push(document.activeElement.outerHTML.slice(0,120));if(document.activeElement!==document.body&&!ring())noring.push(w);if(document.activeElement!==document.body){let c=getComputedStyle(document.activeElement);rings.add(c.outlineWidth+' '+c.outlineStyle+' '+c.outlineColor)}if(i===6){let e=document.activeElement,c=getComputedStyle(e);info('ring probe '+w+' page has focus '+document.hasFocus()+' :focus '+e.matches(':focus')+' focus-visible '+e.matches(':focus-visible')+' outline '+c.outlineWidth+' '+c.outlineStyle+' '+c.outlineColor)}}
+  info('tab order ('+seen.length+'): '+seen.join(' > '))
+  const reach=t=>seen.some(s=>s.includes(t))
+  check('Tab reaches the buttons, not only the text boxes',seen.filter(s=>s.startsWith('button')).length>=5,seen.join(' > '))
+  for(const t of ['New chat','Attach','Preferences'])check('Tab reaches '+t,reach(t),seen.join(' > '))
+  check('Tab comes back round to where it started (no trap)',seen.length<70,seen.length)
+  check('every stop has a name a screen reader can say',unnamed.length===0,unnamed.join(' | '))
+  info('focus rings measured: '+[...rings].join(' | ')+' on background '+getComputedStyle(document.body).backgroundColor);if(document.hasFocus())check('every stop shows a focus ring',noring.length===0,noring.join(' | '));else info('focus ring NOT MEASURED: the test window was not the active window, so WebKit draws no focus styles in it')
+  let fwd=[];q.focus();for(let i=0;i<3;i++){await press('\t');fwd.push(where())}
+  let back=[];for(let i=0;i<3;i++){await press('\t',SHIFT);back.push(where())}
+  check('Shift+Tab walks back the same way',back[0]===fwd[1]&&back[1]===fwd[0]&&back[2]==='textarea:'+name(q),fwd.join(' > ')+' / '+back.join(' > '))
+  // 2. Type and send with the keyboard
+  q.focus();await type('keys only');check('typed keys arrive in the message box',q.value==='keys only',q.value)
+  await press('\r',SHIFT);check('Shift+Return adds a line and does not send',rows.length===0&&q.value.includes('\n'),JSON.stringify(q.value))
+  await press('\r');await until(()=>rows.length===1&&!busy,'answer');check('Return sends one message',rows.length===1&&rows[0][1].startsWith('keys only'),rows.length)
+  await wait(300);check('after sending the keyboard is back in the message box',document.activeElement===q,where())
+  // 3. Commands and Preferences: open, move, leave
+  await press('k',CMD);await wait(300);check('Command K opens Commands with the keyboard in its search box',modal.open&&document.activeElement.tagName==='INPUT'&&modal.contains(document.activeElement),where())
+  let inside=true;for(let i=0;i<25;i++){await press('\t');if(document.activeElement!==document.body&&!modal.contains(document.activeElement))inside=false}
+  check('Tab stays inside the open dialog',inside,where())
+  await press('\x1b');await wait(300);check('Escape closes it and returns the keyboard to the message box',!modal.open&&document.activeElement===q,modal.open+' '+where())
+  await press(',',CMD);await wait(500);check('Command comma opens Preferences',modal.open&&/Preferences/.test(modal.textContent),modal.textContent.slice(0,60))
+  let stops=new Set(),fv=0,tot=0;for(let i=0;i<40;i++){await press('\t');stops.add(where());if(document.activeElement!==document.body){tot++;fv+=document.activeElement.matches(':focus-visible')}};info('preferences focus-visible '+fv+' of '+tot)
+  info('preferences stops: '+[...stops].join(' > '))
+  check('inside Preferences Tab reaches the page list, the menus and Done',[...stops].some(s=>s.startsWith('select'))&&[...stops].some(s=>/Done/.test(s))&&[...stops].filter(s=>s.startsWith('button')).length>=4,[...stops].join(' > '))
+  let sel=[...pane.querySelectorAll('select')].find(s=>s.getAttribute('aria-label')==='Send message with');sel.focus();let was=sel.value
+  await press('down');await wait(300);info('menu after Down: '+sel.value+' (was '+was+')')
+  await press('\x1b');await wait(200);if(modal.open){await press('\x1b');await wait(300)}
+  check('Escape leaves Preferences',!modal.open,where())
+  // 4. An attached file can be taken off with the keyboard
+  addFiles([new File(['x'],'removable.txt',{type:'text/plain'})]);await until(()=>staged.length===1,'file prepared')
+  let rm=attachbar.querySelector('.chip button');q.focus();let found=false
+  for(let i=0;i<70&&!found;i++){await press('\t');found=document.activeElement===rm}
+  check('Tab reaches the remove button of an attached file',found,where()+' / '+(rm&&rm.outerHTML.slice(0,120)))
+  if(found){await press(' ');await wait(600);check('Space on it removes the file',staged.length===0,staged.length)}
+  // 5. A new chat from the keyboard
+  let one=current;await press('n',CMD);await until(()=>current!==one,'new chat',5000);check('Command N starts a new chat with the keyboard in the message box',document.activeElement===q,where())
+  post('snapshot',{file:'shot-keys'});await wait(600)
+ }catch(e){check('script',false,e.message+' | focus '+where()+' | modal '+modal.open)}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

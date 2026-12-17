@@ -1,0 +1,4 @@
+#!/bin/zsh
+umask 077
+cd "$HOME/Library/Application Support/HarborLocal" || exit 1
+exec .venv/bin/python -I release.py >>app.log 2>&1

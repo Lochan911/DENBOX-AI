@@ -1,0 +1,30 @@
+<script>
+// REAL MODEL recovery: the test harness kills the engine in the middle of an answer; the window must recover.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(100)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,600)])
+ const state=()=>composerBox.dataset.state
+ const added=last=>rows.length&&rows.at(-1)[0]!==last
+ const ask=async(q,label)=>{let last=rows.length?rows.at(-1)[0]:0;fill(q);await until(()=>state()==='READY','ready');go.click();await until(()=>added(last)&&rows.at(-1)[2]!==null&&!busy,label,300000);return rows.at(-1)[2]}
+ try{
+  await until(()=>all.length,'load',30000);setPref('motion','Reduced')
+  let a=await ask('What is 20 plus 22? Reply with the number only.','first answer');check('before any fault the model answers',/\b42\b/.test(a),a)
+  for(const who of ['worker','coordinator']){
+   let last=rows.at(-1)[0],t=Date.now()
+   fill('Write about 500 words on how lighthouses work.');await until(()=>state()==='READY','ready');go.click()
+   await until(()=>busy&&stream&&stream.innerText.length>150,'long answer started',180000)
+   const shown=stream.innerText.length
+   post('error',{text:'KILL '+who});
+   await until(()=>!busy&&added(last)&&rows.at(-1)[2]!==null,'the window is free again after the '+who+' was killed',90000)
+   const got=rows.at(-1)[2]||'',secs=((Date.now()-t)/1000).toFixed(1)
+   post('error',{text:'INFO after the '+who+' was killed ('+secs+' s): '+shown+' characters were on screen; the stored answer is '+got.length+' characters and ends: '+JSON.stringify(got.slice(-140))+' | status: '+statusText.textContent})
+   check(who+' killed: the part already written is kept',got.length>=shown*0.8&&/lighthouse/i.test(got),got.slice(0,200))
+   check(who+' killed: the answer is marked as unfinished or failed, not shown as complete',/Stopped before this answer was finished|failed|interrupted|stopped/i.test(got),got.slice(-200))
+   a=await ask('What is 30 plus 5? Reply with the number only.','answer after the '+who+' was killed');check(who+' killed: the next question is answered',/\b35\b/.test(a),a)
+   post('error',{text:'ROUND '+who});await wait(2500)
+  }
+ }catch(e){check('script',false,e.message+' | state '+composerBox.dataset.state+' turns '+rows.length+' busy '+busy+' status '+statusText.textContent)}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

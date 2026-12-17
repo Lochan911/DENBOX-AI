@@ -1,0 +1,30 @@
+<script>
+// REAL MODEL: synthetic files attached in the real window and answered by the owner's local model. Not part of the offline regression.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(100)}await wait(100)}
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,900)])
+ const state=()=>composerBox.dataset.state
+ const fx=JSON.parse(REQUEST_HERE),file=name=>new File([Uint8Array.from(atob(fx.files[name]),c=>c.charCodeAt(0))],name)
+ const ask=async(label,names,question,expect,made)=>{
+  let n=rows.length,t=Date.now()
+  addFiles(names.map(file));await until(()=>staged.length===names.length&&state()!=='PREPARING','files prepared for '+label,60000)
+  fill(question);await until(()=>state()==='READY','ready');go.click()
+  await until(()=>rows.length>n,'stored');let first=0
+  await until(()=>{if(!first&&document.body.innerText.length&&stream)first=Date.now();return rows.length>n&&rows.at(-1)[2]!==null&&!busy},'answer for '+label,420000)
+  let a=rows.at(-1),answer=a[2]||'',secs=((Date.now()-t)/1000).toFixed(1)
+  post('error',{text:'INFO '+label+' ('+secs+' s): '+answer.replace(/\s+/g,' ').slice(0,700)})
+  post('error',{text:'INFO '+label+' stats: '+(a[8]||'').slice(0,300)})
+  for(const [what,re] of expect)check(label+': the answer has '+what,re.test(answer),answer.slice(0,600))
+  check(label+': the message shows its files',JSON.parse(a[9]||'[]').length===names.length,a[9])
+  if(made!==undefined)check(label+': '+(made?'a file was made':'no file was made, the answer is in the chat'),(Array.isArray(a[3])?a[3]:JSON.parse(a[3]||'[]')).length===made,JSON.stringify(a[3])+' | '+answer.slice(0,120))
+  return answer
+ }
+ try{
+  await until(()=>all.length,'load',30000);setPref('motion','Reduced')
+  for(const c of fx.cases)await ask(c.label,c.names,c.question,c.expect.map(([w,r])=>[w,new RegExp(r,'i')]),c.made)
+  post('snapshot',{file:'shot-real-attach'});await wait(800)
+ }catch(e){check('script',false,e.message+' | state '+composerBox.dataset.state+' staged '+staged.length+' turns '+rows.length+' last '+JSON.stringify(rows.at(-1)||'').slice(0,300))}
+ post('error',{text:JSON.stringify(log)});await wait(200);post('test',{result:'done'})
+})()
+</script>

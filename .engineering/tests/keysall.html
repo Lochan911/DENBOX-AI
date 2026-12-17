@@ -1,0 +1,73 @@
+<script>
+// Keyboard pass over every dialog, every Preferences page and the menus, with real key events sent to the
+// synthetic window only. keyswin.html covers the main window, Commands and sending; this covers the rest.
+(async()=>{
+ const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+ const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,900)])
+ const CODE={'\t':48,'\x1b':53,down:125,up:126},CHAR={down:'\uf701',up:'\uf700'}
+ const keys=async(k,n=1,flags=0)=>{post('harness',{keys:Array(n).fill([CHAR[k]??k,CODE[k],flags])});await wait(35+n*15)}
+ const seen=e=>{if(!e.getClientRects().length)return false;for(let p=e;p;p=p.parentElement){let s=getComputedStyle(p);if(s.visibility==='hidden'||s.display==='none'||p.hidden)return false}return true}
+ const label=e=>!e||e===document.body?'(nothing)':(e.tagName.toLowerCase()+':'+(e.getAttribute('aria-label')||e.title||e.placeholder||e.textContent.trim().slice(0,28)||e.id||e.className))
+ const ring=e=>{let s=getComputedStyle(e),box=e.closest('#composerBox');return parseFloat(s.outlineWidth)>=2&&s.outlineStyle!=='none'||s.boxShadow!=='none'||!!box&&getComputedStyle(box).boxShadow!=='none'}
+ const controls=root=>[...root.querySelectorAll('button,a[href],input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e=>seen(e)&&!e.disabled&&e.tabIndex>=0&&!e.closest('[inert]')&&!(e.closest('details:not([open])')&&!e.closest('summary')))
+ const visits=[],ringless=new Set()
+ // Tab round the open view: everything reached, each stop ringed, never leaving the view.
+ async function round(view,root){
+  let want=controls(root);if(!want.length){check(view+': has controls',false,'none found');return}
+  visits.length=0;ringless.clear()
+  // one Tab at a time, reading where the keyboard is: a date field's parts take focus without telling the page
+  let n=Math.min(want.length+10,120);for(let i=0;i<n;i++){await keys('\t');let a=document.activeElement;if(visits.at(-1)!==a){visits.push(a);if(!ring(a))ringless.add(a)}}
+  let got=new Set(visits),missed=want.filter(e=>!got.has(e)&&!(e.type==='radio'&&[...got].some(g=>g.type==='radio'&&g.name===e.name)))
+  let left=visits.filter(e=>!root.contains(e)&&e!==document.body)
+  check(view+': Tab reaches every control ('+want.length+')',!missed.length,missed.map(label).join(' · ')+(missed.length?' || route: '+visits.map(label).join(' > '):''))
+  check(view+': every stop shows a focus ring',![...ringless].some(e=>root.contains(e)),[...ringless].filter(e=>root.contains(e)).map(label).join(' · '))
+  check(view+': Tab stays inside',!left.length,[...new Set(left)].map(label).join(' · '))
+ }
+ async function dialog(view,open,{escape=true}={}){
+  q.focus();await wait(60);open();await wait(500)
+  check(view+': keyboard starts inside',modal.open&&modal.contains(document.activeElement),label(document.activeElement))
+  await round(view,modal)
+  if(escape){
+   await keys('\x1b');await wait(150);if(modal.open){await keys('\x1b');await wait(150)}   // a search box may take the first Escape
+   check(view+': Escape closes it and gives the keyboard back',!modal.open&&document.activeElement!==document.body,'open '+modal.open+', focus '+label(document.activeElement))
+  }
+  if(modal.open)modal.close()
+ }
+ async function menuCheck(view,open){
+  let opener=document.activeElement;open();await wait(200)
+  let m=document.getElementById('menu');if(!m){check(view+': opens',false);return}
+  let items=[...m.querySelectorAll('button')].filter(seen),order=[]
+  check(view+': keyboard starts on the first item',document.activeElement===items[0],label(document.activeElement))
+  let bare=[];for(let i=0;i<items.length;i++){order.push(document.activeElement);if(!ring(document.activeElement))bare.push(label(document.activeElement));await keys('down')}
+  check(view+': Down arrow visits every item and wraps',items.every(b=>order.includes(b))&&document.activeElement===items[0],order.length+' of '+items.length)
+  await keys('up');check(view+': Up arrow wraps to the last item',document.activeElement===items.at(-1),label(document.activeElement))
+  check(view+': items show a focus ring',!bare.length,bare.join(' · '))
+  await keys('\x1b');await wait(100)
+  check(view+': Escape closes it and gives the keyboard back',!document.getElementById('menu')&&document.activeElement===opener,label(document.activeElement))
+ }
+ try{
+  for(let i=0;i<200&&!all.length;i++)await wait(25)
+  for(let i=0;i<100&&!document.querySelector('.assistant');i++)await wait(50)
+  post('harness',{activate:1});setPref('motion','Reduced');await wait(600)
+  // menus, opened from the controls that open them
+  let rowMore=[...document.querySelectorAll('nav button')].find(b=>/More|Options|actions/i.test(b.title||'')&&seen(b))
+  if(rowMore){rowMore.focus();await menuCheck('Chat menu',()=>rowMore.click())}else check('Chat menu: its button is in the chat list',false)
+  let sortB=[...document.querySelectorAll('button')].find(b=>/Sort|Filter/i.test(b.title||'')&&seen(b))
+  if(sortB){sortB.focus();await menuCheck('Sort and filter menu',()=>sortB.click())}else check('Sort and filter menu: has a button',false)
+  let moreB=[...document.querySelectorAll('.assistant~* button, section button')].find(b=>/More/i.test(b.title||'')&&seen(b))
+  if(moreB){moreB.focus();await menuCheck('Answer menu',()=>moreB.click())}else check('Answer menu: has a button',false)
+  // dialogs
+  await dialog('Files',library)
+  await dialog('Reasoning',reasoning)
+  await dialog('Confirmation',()=>confirmBox('Delete this test?','x','Delete',()=>{}))
+  await dialog('Name box',()=>form('Name','',()=>{}))
+  await dialog('Move to project',()=>projectMenu(all[0]))
+  await dialog('Get started',getStarted)
+  await dialog('Support',()=>post('donate'))
+  // every Preferences page
+  settings('General');await wait(300);let pages=[...modal.querySelectorAll('.pages button')].map(b=>b.dataset.page);modal.close()
+  for(let p of pages)await dialog('Preferences '+p,()=>settings(p),{escape:p==='General'})
+  post('test',{result:JSON.stringify(log)})
+ }catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,300));post('test',{result:JSON.stringify(log)})}
+})()
+</script>

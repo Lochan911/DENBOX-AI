@@ -1,0 +1,8 @@
+<script>
+const keys=[],k=(key)=>window.dispatchEvent(new KeyboardEvent('keydown',{key,metaKey:true}))
+setTimeout(()=>{k('k');keys.push(modal.open);modal.close();k('b')},600)
+setTimeout(()=>{keys.push(side.hidden);k('b');k('n')},1200)
+setTimeout(()=>{keys.push(current!==1);change(current,'title','Field notes');change(current,'pin',true);change(current,'project','Design');setPref('theme','Light')},2000)
+setTimeout(()=>{keys.push(heading.innerText==='Field notes');k('f');keys.push(document.activeElement===find);q.focus();post('snapshot',{file:'workspace'})},2800)
+setTimeout(()=>post('test',{result:JSON.stringify(keys)}),4400)
+</script>

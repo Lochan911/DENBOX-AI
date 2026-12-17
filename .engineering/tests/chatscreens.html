@@ -1,0 +1,30 @@
+<script>
+// Capture tool: a chat with made-up content (table, code, formula), while streaming, finished, searched and with the sidebar hidden.
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ const until=async(test,label)=>{for(let i=0;i<150;i++){if(test())return;await wait(40)}throw Error(label+' :: '+statusText.textContent)}
+ const shot=async name=>{await wait(300);document.getAnimations().forEach(a=>{try{a.finish()}catch(e){}});await wait(80);post('snapshot',{file:'shot-'+name});await wait(450)}
+ const problems=[];window.addEventListener('error',e=>problems.push(String(e.message)))
+ try{
+  await until(()=>all.length,'startup')
+  let n=0
+  setPref('theme','Light')
+  fill('Show me a table, some code and a formula about tides');await shot('light-chat-draft');n++
+  go.click()
+  await until(()=>busy&&thread.innerText.includes('made-up example'),'stream')
+  await shot('light-chat-streaming');n++
+  await until(()=>!busy&&thread.querySelector('table')&&thread.querySelector('pre'),'answer')
+  if(!thread.querySelector('.katex'))problems.push('formula not rendered')
+  if(!thread.querySelector('button[aria-label="Regenerate"]'))problems.push('no Regenerate button')
+  for(const theme of ['Light','Dark']){
+   setPref('theme',theme);const t=theme.toLowerCase()
+   thread.scrollTop=0;await shot(t+'-chat-answer');n++
+   toggleLeft();await shot(t+'-chat-sidebar-hidden');n++;toggleLeft()
+   find.value='zzzz no such chat';find.oninput();await wait(500);await shot(t+'-search-no-results');n++
+   find.value='tides';find.oninput();await wait(500);await shot(t+'-search-results');n++
+   find.value='';find.oninput();await wait(300)
+  }
+  post('test',{result:'PASS chat screens '+n+' captured; problems: '+(problems.length?problems.join(' | '):'none')})
+ }catch(e){post('test',{result:'FAIL '+e.message+' '+problems.join(' | ')})}
+})()
+</script>

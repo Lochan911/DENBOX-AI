@@ -1,0 +1,18 @@
+<script>
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ for(let i=0;i<100&&!all.length;i++)await wait(50)
+ if(!all.length||modal.open){post('test',{result:'FAIL initial state'});return}
+ const sample='Draft recovery · 文字 🦉'
+ if(REQUEST_HERE==='write'){
+  fill('Earlier draft')
+  await wait(750)
+  fill(sample)
+  post('test',{result:'PASS requested close'})
+ }else if(REQUEST_HERE==='check'){
+  if(q.value!==sample){post('test',{result:'FAIL text after immediate close'});return}
+  clearDraft()
+  post('test',{result:'PASS restored and cleared'})
+ }else post('test',{result:q.value===''?'PASS clear survived close':'FAIL stale text'})
+})()
+</script>

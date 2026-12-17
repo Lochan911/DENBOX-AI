@@ -1,0 +1,54 @@
+<script>
+const part=REQUEST_HERE,log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=180000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,500)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const byTitle=(root,t)=>[...root.querySelectorAll('button')].find(b=>b.title===t||b.textContent.trim()===t)
+const press=(root,t)=>{let b=byTitle(root,t);if(!b)throw Error('no control: '+t);b.click()}
+const ask=(op,args={})=>healthAsk(op,args)
+async function first(){
+ await until(()=>all.length,'load')
+ // Three crashed model workers in a row: the engine is marked degraded and the owner is told.
+ for(let k=0;k<3;k++){fill('Say hello number '+k);go.click();await until(()=>busy,'start '+k);await wait(1500);post('harness',{crash:1});await until(()=>!busy,'crashed '+k,60000)}
+ let v=await ask('status')
+ check('three crashed workers mark the engine degraded',v.engine==='DEGRADED',v.engine)
+ check('the owner is told where to look',notice.textContent.includes('Diagnostics'),notice.textContent)
+ check('each crash is recorded without message text',v.events.filter(e=>e.kind==='worker_failed').length===3&&!JSON.stringify(v.events).includes('hello'),JSON.stringify(v.events.slice(-4)))
+ check('nothing was retried by itself',rows.length===3,rows.length)
+ settings('Diagnostics');await until(()=>pane.querySelector('.check'),'checks',60000)
+ check('diagnostics show all checks',pane.querySelectorAll('.check').length>=12,pane.querySelectorAll('.check').length)
+ check('the engine state is shown',pane.textContent.includes('DEGRADED'))
+ await snap('diagnostics')
+ press(pane,'Restart AI Engine');await wait(200);press(modal,'Restart');await wait(300)
+ settings('Diagnostics');await until(()=>pane.textContent.includes('RECOVERY ATTEMPT'),'restart shown',20000)
+ check('restart puts the engine into a recovery attempt',true);modal.close()
+ fill('Reply with exactly the word: lantern');go.click();await until(()=>busy,'s');await until(()=>!busy,'answer')
+ v=await ask('status');check('a good answer marks the engine recovered',v.engine==='RECOVERED'&&/lantern/i.test(rows.at(-1)[2]),v.engine+' '+rows.at(-1)[2])
+ // A frozen window is noticed by the watchdog
+ post('harness',{freeze:8});await wait(4000)
+ v=await ask('status');check('a frozen window is recorded',v.events.some(e=>e.kind==='ui_stall'),JSON.stringify(v.events.slice(-3)))
+ // Repair and report
+ v=await ask('repair');check('repair reports what it did',v.done?.length>0,v.done)
+ v=await ask('export');check('the report is saved',v.done?.[0]?.includes('no chats'),v.done)
+ v=await ask('integrity');check('development copy is recognised',v.checks[0].detail.includes('Development'),v.checks[0].detail)
+ settings('Setup');await until(()=>pane.querySelector('.perm'),'setup',60000)
+ check('setup lists every permission with a status',pane.querySelectorAll('.perm').length===8&&pane.querySelectorAll('.pill').length===8,pane.querySelectorAll('.perm').length)
+ check('no permission is shown as granted without asking macOS',![...pane.querySelectorAll('.pill')].some(p=>p.textContent==='Granted'),[...pane.querySelectorAll('.pill')].map(p=>p.textContent).join())
+ await snap('setup');modal.close()
+ check('every icon is drawn',!document.querySelector('i[data-lucide]'))
+}
+async function second(){
+ await until(()=>all.length,'load');await until(()=>modal.open,'offer',8000)
+ check('after repeated crashes, safe mode is offered',modal.textContent.includes('ended unexpectedly'),modal.textContent.slice(0,120))
+ press(modal,'Use safe mode');await wait(800)
+ let v=await ask('status');check('safe mode is set for the next start',v.nextsafe,JSON.stringify(v).slice(0,200))
+}
+async function third(){
+ await until(()=>all.length,'load');await wait(600)
+ check('safe mode is shown',document.body.classList.contains('safemode'))
+ let v=await ask('status');check('safe mode is active',v.safe)
+ check('chats are still there in safe mode',all.length>=1&&rows.length>=1,rows.length)
+ await ask('safe',{on:false});v=await ask('status');check('safe mode can be left',!v.nextsafe)
+}
+setTimeout(async()=>{try{await ({first,second,third})[part]()}catch(e){check('RUN',false,e.message+' '+(e.stack||'').slice(0,80))}post('test',{result:JSON.stringify(log)})},700)
+</script>

@@ -1,0 +1,15 @@
+<script>
+setTimeout(()=>post('snapshot',{file:'first'}),1800)
+setTimeout(()=>setPref('theme','Light'),3000)
+setTimeout(()=>post('snapshot',{file:'light'}),4400)
+setTimeout(()=>setPref('theme','Dark'),5800)
+setTimeout(()=>post('snapshot',{file:'dark'}),7200)
+</script>
+<script>
+setTimeout(()=>{
+ const skip=[...modal.querySelectorAll('button')].find(b=>b.innerText.includes('Skip for now'))
+ const ok=modal.open && ['Download and set up','Browse','Set up cloud'].every(t=>modal.innerText.includes(t))
+ if(skip) skip.click()
+ setTimeout(()=>post('test',{result:ok && skip && !modal.open?'PASS welcome options and skip':'FAIL welcome'}),800)
+},8700)
+</script>

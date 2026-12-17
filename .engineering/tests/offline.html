@@ -1,0 +1,52 @@
+<script>
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ const see=async text=>{for(let i=0;i<100;i++){if(modal.open&&modal.innerText.includes(text))return;await wait(50)}throw Error('missing '+text)}
+ const click=text=>{const b=[...modal.querySelectorAll('button')].find(b=>b.innerText.includes(text));b.focus();b.click()}
+ const focused=text=>{if(document.activeElement?.getAttribute('aria-label')!==text)throw Error('focus missing on '+text)}
+ try{
+  await see('Checking local')
+  for(const t of ['GB memory','free storage','Browse','Skip for now','Set up cloud'])await see(t)
+  focused('Browse')
+  await see('Could not check')
+  focused('Browse')
+  click('Retry check')
+  await see('Free up');await see('4.0 GB free storage')
+  focused('Retry check')
+  if(modal.innerText.includes('Download and set up'))throw Error('low disk download')
+  post('snapshot',{file:'low-space'})
+  await wait(450)
+  click('Retry check')
+  await see('Download and set up')
+  focused('Download and set up')
+  post('harness',{nav:'tab'})
+  await wait(250)
+  focused('Browse')
+  for(const [nav,label] of [['tab','Set up cloud'],['tab','Skip for now'],['tab','Download and set up'],['back','Skip for now']]){
+   post('harness',{nav});await wait(170);focused(label)
+  }
+  post('harness',{nav:'escape'})
+  await wait(150)
+  if(modal.open)throw Error('Escape did not close')
+  if(document.activeElement!==q)throw Error('composer focus not restored')
+  getStarted()
+  await see('Download and set up')
+  focused('Browse')
+  const select=modal.querySelector('select')
+  if(!select||select.value!=='fixture/compact'||!modal.innerText.includes('arm64'))throw Error('hardware or default')
+  const choose=t=>{select.value='fixture/'+t;select.dispatchEvent(new Event('change'))}
+  await see('Text and pictures')
+  choose('balanced');await see('Free up')
+  if(modal.innerText.includes('Download and set up'))throw Error('oversize choice allowed')
+  choose('incompatible');await see('Test unsupported architecture')
+  if(modal.innerText.includes('Download and set up'))throw Error('unsupported choice allowed')
+  choose('small');await see('Text only');await see('download 1.0 GB')
+  let captured
+  startDownload=(...args)=>{captured=args}
+  settings=()=>{}
+  click('Download and set up')
+  if(captured?.[0]!=='fixture/small'||captured[1]!=='a'.repeat(40)||captured[2]!==2**30)throw Error('wrong selected model')
+  post('test',{result:'PASS offline recovery'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

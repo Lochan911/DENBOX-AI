@@ -1,0 +1,39 @@
+<script>
+(async()=>{
+ const until=async(test,label)=>{
+  for(let i=0;i<65;i++){if(test())return;await new Promise(r=>setTimeout(r,40))}
+  throw Error(label+' '+modal.innerText.slice(-200))
+ }
+ const field=label=>modal.querySelector('[aria-label="'+label+'"]')
+ const click=label=>{const b=field(label);if(!b)throw Error('missing '+label);b.click()}
+ try{
+  await until(()=>all.length,'startup')
+  fill('Existing notes');settings('Prompts')
+  await until(()=>$('promptlist').innerText.includes('first prompt'),'loaded')
+  const save=(name,text)=>{field('Prompt name').value=name;field('Prompt text').value=text;click('Save prompt')}
+  save('Reject','Keep my text')
+  await until(()=>modal.innerText.includes('Could not save'),'save failure')
+  if(field('Prompt text').value!=='Keep my text'||field('Save prompt').disabled)throw Error('unsaved input lost')
+  save('Draft','Café 🌊')
+  await until(()=>field('Edit Draft'),'created')
+  click('Edit Draft');save('Revised','New content')
+  await until(()=>field('History of Revised'),'edited')
+  const search=field('Search saved prompts')
+  search.value='missing';search.oninput()
+  if(!$('promptlist').innerText.includes('No matching'))throw Error('empty')
+  search.value='CONTENT';search.oninput();click('History of Revised')
+  await until(()=>field('Version preview')?.value==='Café 🌊','preview')
+  search.value='';search.oninput();click('Restore version')
+  await until(()=>field('Version preview')?.value==='New content'&&field('Insert Draft'),'restored')
+  click('Insert Draft')
+  if(q.value!=='Existing notes\n\nCafé 🌊'||busy||modal.open)throw Error('unsafe insertion')
+  palette();click('Prompt: Draft')
+  if(q.value!=='Existing notes\n\nCafé 🌊\n\nCafé 🌊')throw Error('command replaced draft')
+  settings('Prompts');await until(()=>field('Delete Draft'),'reopened')
+  click('Delete Draft');click('Cancel')
+  click('Delete Draft');click('Delete')
+  await until(()=>$('promptlist').innerText.includes('first prompt'),'deleted')
+  post('test',{result:'PASS prompt library'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

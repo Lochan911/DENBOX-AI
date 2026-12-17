@@ -1,0 +1,16 @@
+<script>
+let task=REQUEST_HERE,base=receive,phase=0
+const finishTest=x=>post('test',{result:JSON.stringify(x)})
+receive=function(v){
+ base(v)
+ if(!phase&&v.rows){
+  phase=1
+  if(task.startsWith('project:')){change(current,'project',task.slice(8));setTimeout(()=>finishTest(['project',task.slice(8)]),800)}
+  else if(task.startsWith('upload:'))post('drop',{name:task.slice(7),data:'B64_TEST'})
+  else {fill(task);go.onclick()}
+ }else if(phase===1&&v.rows&&!busy&&!task.startsWith('project:')&&rows.length&&rows.at(-1)[2]!==null){
+  phase=2;let r=rows.at(-1)
+  setTimeout(()=>{post('snapshot',{file:'legal'+r[0]});setTimeout(()=>finishTest([r[0],r[2].slice(0,240),r[3],statusText.textContent,preview.lastElementChild?.tagName]),1300)},900)
+ }}
+setTimeout(()=>finishTest(['timeout']),900000)
+</script>

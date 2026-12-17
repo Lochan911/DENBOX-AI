@@ -1,0 +1,67 @@
+// Diagnostics & System Health, and Setup & permissions. Every button asks the app to do the real thing.
+const healthAsk=(op,args={})=>new Promise((ok,no)=>{let id=dev.next++;dev.waiting.set(id,[ok,no]);post('health',{op,id,...args})})
+const HEALTH_ICON={OK:'circle-check',WARN:'triangle-alert',FAIL:'circle-x'}
+function askBox(title,text,label,fn,i='check'){modalStart(title);el(modal,'p',text,'muted');command(i,label,fn).className='primary';command('x','Cancel',()=>{}).focus();icons()}
+function healthRows(box,checks,first=false){for(let c of checks.slice().reverse()){let r=document.createElement('div');r.className='check '+c.status.toLowerCase();first?box.prepend(r):box.insertBefore(r,box.firstChild);icon(r,HEALTH_ICON[c.status]||'circle');let t=el(r,'div');el(t,'b',c.label);el(t,'span',' · '+c.detail);if(c.fix)el(t,'small',c.fix)}icons()}
+function healthWhen(t){if(!t)return'never';let s=(Date.now()/1000-t)|0;return s<60?'just now':s<3600?Math.round(s/60)+' min ago':new Date(t*1000).toLocaleString()}
+PAGES['Diagnostics']=()=>{
+ el(pane,'p','Checks run on this Mac. Nothing is sent anywhere, and reports never contain your chats or files.','muted')
+ let top=el(pane,'div','','healthtop'),acts=el(pane,'div','','healthacts'),err=el(pane,'p','','toolerror'),done=el(pane,'div','','healthdone'),list=el(pane,'div','','checks'),bar=el(pane,'progress');bar.id='healthbar';bar.max=100;bar.hidden=true;err.hidden=true;err.setAttribute('role','alert');done.setAttribute('role','status')
+ let hist=el(pane,'details','','healthlog');el(hist,'summary','Recent events and crash history');let log=el(hist,'div')
+ const show=v=>{if(!pane.contains(top))return;top.replaceChildren();for(let [a,b] of [['Version',v.version],['AI engine',v.engine+(v.busy?' · answering':'')],['Mode',v.safe?'Safe mode':'Normal'+(v.nextsafe?' · safe mode at next start':'')],['Last full check',healthWhen(v.last)]]){let r=el(top,'div','','shortcut');el(r,'span',a);el(r,'small',b)}
+  if(v.checks?.length){list.replaceChildren();healthRows(list,v.checks)}
+  if(v.done?.length){done.replaceChildren();for(let d of v.done)el(done,'p',d)}
+  log.replaceChildren();if(!v.events.length)el(log,'p','No events yet.','muted');for(let e of v.events.slice().reverse()){let r=el(log,'div','','shortcut');el(r,'span',e.kind.replaceAll('_',' ')+(e.detail?' — '+e.detail:''));el(r,'small',new Date(e.t*1000).toLocaleString())}
+  safeBtn.lastChild.textContent=v.nextsafe?'Leave safe mode':'Enter safe mode'}
+ const run=async(op,args,busyText)=>{err.hidden=true;done.replaceChildren();let b=document.activeElement;for(let x of acts.querySelectorAll('button'))x.disabled=true;if(busyText)el(done,'p',busyText,'muted');if(op==='models')bar.hidden=false;try{let v=await healthAsk(op,args);if(op!=='run'&&op!=='status'&&v.checks)healthRows(list,v.checks,true);show(op==='status'||op==='run'?v:{...v,checks:null,last:lastSeen})}catch(e){err.textContent=e.message;err.hidden=false}finally{bar.hidden=true;if(pane.contains(acts))for(let x of acts.querySelectorAll('button'))x.disabled=false;b?.focus?.()}}
+ let lastSeen=0
+ btn(acts,'stethoscope','Run Full Diagnostics',()=>run('run',{},'Checking…').then(()=>lastSeen=Date.now()/1000))
+ btn(acts,'rotate-ccw','Restart AI Engine',()=>askBox('Restart the AI engine?','Any answer being written now is stopped. Your chats are kept.','Restart',()=>run('restart'),'rotate-ccw'))
+ btn(acts,'fingerprint','Verify Model Files',()=>run('models',{},'Reading every model file. A large model takes a minute or two…'))
+ btn(acts,'shield-check','Check Application Integrity',()=>run('integrity',{},'Checking the app’s signature and files…'))
+ btn(acts,'wrench','Repair Recoverable Issues',()=>run('repair'))
+ btn(acts,'file-down','Export Diagnostic Report',()=>run('export'))
+ btn(acts,'folder-open','Open Logs',()=>run('logs'))
+ let safeBtn=btn(acts,'life-buoy','Enter safe mode',()=>{let on=safeBtn.lastChild.textContent.startsWith('Enter');if(on)askBox('Use safe mode?','At the next start, scheduled tasks, connected tools, plugin skills and voice warm-up stay off. Chats, files and the AI model still work. Nothing is deleted.','Use safe mode',()=>run('safe',{on:true}),'life-buoy');else run('safe',{on:false})})
+ btn(hist,'eraser','Clear diagnostic history',()=>confirmBox('Clear the diagnostic history?','Only the list of events is cleared. Chats and files are not affected.','Clear',()=>run('clear')))
+ healthAsk('status').then(v=>{lastSeen=v.last;show(v);run('run',{},'Checking…')}).catch(e=>{err.textContent=e.message;err.hidden=false})
+ icons()
+}
+const PERMISSIONS=[
+ ['folder-open','Files and folders','Not needed','Only the files and folders you pick, drop or paste. DENBOX AI does not ask for Full Disk Access, Documents or Downloads.','Nothing changes; you choose each file.',null],
+ ['mic','Microphone','mic','Live voice chat. Sound stays in memory on this Mac and is turned into text here. The small helper DENBOX Microphone asks macOS the first time you start voice chat.','Voice chat is unavailable; typing works as before.','Privacy_Microphone'],
+ ['mouse-pointer-click','Accessibility','hands','Computer use: lets the helper DENBOX Control read and press controls in apps you allow, only during such a task.','Computer use is unavailable.','Privacy_Accessibility'],
+ ['monitor','Screen Recording','hands','Optional for Computer use: a picture of the one app the agent is using.','The agent works from the app’s controls without pictures.','Privacy_ScreenCapture'],
+ ['key-round','Keychain','On request','Passwords for connections you add are kept in your macOS Keychain, not in DENBOX files.','You cannot save passwords for connections.',null],
+ ['globe','Network','Optional','Only when you ask: web search, reading a web page, connections, regulation lookup. Chats and files stay on this Mac.','Everything else works offline.',null],
+ ['bell','Notifications','Not used','DENBOX AI does not send notifications.','',null],
+ ['camera','Camera','Not used','DENBOX AI does not use the camera.','',null]]
+PAGES['Setup']=()=>{
+ el(pane,'p','What DENBOX AI needs on this Mac, and why. macOS asks you itself; DENBOX AI never approves anything for you.','muted')
+ let checks=el(pane,'div','','checks');el(checks,'p','Checking this Mac…','muted');let perms=el(pane,'div','','perms'),err=el(pane,'p','','toolerror');err.hidden=true
+ healthAsk('run').then(v=>{if(!pane.contains(checks))return;checks.replaceChildren();healthRows(checks,v.checks.filter(c=>['os','chip','memory','disk','write','database','runtime','model','integrity','network'].includes(c.key)));drawPerms(v.mic,null)}).catch(e=>{err.textContent=e.message;err.hidden=false})
+ const drawPerms=(mic,hands)=>{perms.replaceChildren();el(perms,'h3','Permissions')
+  for(let [i,name,kind,why,decline,page] of PERMISSIONS){let card=el(perms,'section','','linkcard perm');let h=el(card,'div','','row');icon(h,i);el(h,'b',name)
+   let status=kind==='mic'?{granted:'Granted',denied:'Denied',restricted:'Restricted','not asked':'Not requested'}[mic]||'Not requested':kind==='hands'?(hands?(hands[name==='Accessibility'?'access':'screen']?'Granted':'Not granted'):'Not checked'):kind
+   el(h,'span',status,'pill '+status.toLowerCase().replace(/ /g,''));el(card,'small',why);if(decline)el(card,'small','If you decline: '+decline,'muted')
+   let row=el(card,'div','','row');if(page)btn(row,'settings','Open System Settings',()=>post('health',{op:'privacy',page}));if(kind==='hands')btn(row,'refresh-cw','Check now',async()=>{try{let v=await new Promise((ok,no)=>{let id=dev.next++;dev.waiting.set(id,[ok,no]);post('hands',{op:'status',id,args:{}})});drawPerms(mic,v)}catch(e){err.textContent=e.message;err.hidden=false}})
+  }
+  let end=el(perms,'div','','row');btn(end,'check','Done',()=>{setPref('setup.done','1');modal.close()}).className='primary';icons()}
+}
+function safeOffer(){askBox('DENBOX AI ended unexpectedly several times','Safe mode starts it without scheduled tasks, connected tools, plugin skills or voice warm-up, so you can check what is wrong. Your chats and files are kept.','Use safe mode',()=>{post('health',{op:'safe',on:true,id:-1});message('Safe mode is set. Quit and reopen DENBOX AI to start in it.')},'life-buoy')}
+// Performance: the mode, how closely videos are looked at, and what this Mac is doing now. Nothing is estimated: what cannot be read is left out.
+const POWER_TEXT={'Balanced':'Normal settings. DENBOX saves power by itself while this Mac is hot or the battery is at 20% or less.','Maximum performance':'More room for deep thinking, more pictures of a video, and this Mac stays awake while an answer is written. It uses more power.','Battery saver':'No automatic deep thinking, fewer pictures of a video, and live voice loads its model anew for each turn, so it answers later.'}
+PAGES['Performance']=()=>{
+ const here=pane;paneDropdown('Performance mode','power',Object.keys(POWER_TEXT));let mode=pane.lastChild,about=el(pane,'p','','muted');about.setAttribute('role','status')
+ paneDropdown('Look at videos','video',['Balanced','Quick','Thorough']);el(pane,'p','Quick: up to 12 pictures and 15 minutes of sound. Balanced: 36 pictures and 1 hour. Thorough: 108 pictures and 3 hours, which can take many minutes. Each answer says what was covered.','muted')
+ el(pane,'h3','This Mac now');let now=el(pane,'div','','healthtop load'),err=el(pane,'p','','toolerror');err.hidden=true;err.setAttribute('role','alert')
+ el(pane,'h3','Last answers');let last=el(pane,'div','','healthtop')
+ const line=(box,a,b)=>{let r=el(box,'div','','shortcut');el(r,'span',a);el(r,'small',b)},size=b=>(b/2**30).toFixed(b<2**34?1:0)+' GB',middle=a=>a.slice().sort((x,y)=>x-y)[a.length>>1]
+ const say=()=>about.textContent=POWER_TEXT[mode.value],change=mode.onchange;mode.onchange=()=>{change();say();setTimeout(look,300)};say()
+ const look=async()=>{try{let v=await healthAsk('load');if(!here.isConnected||pane!==here)return;err.hidden=true;about.textContent=v.why||POWER_TEXT[mode.value];now.replaceChildren()
+   if(v.cpu!==null)line(now,'Processor',v.cpu+'%');if(v.gpu!==null)line(now,'Graphics',v.gpu+'%');if(v.memory!==null)line(now,'Memory in use',size(v.memory)+' of '+size(v.total));if(v.pressure)line(now,'Memory pressure',v.pressure+(v.swap?' · '+Math.round(v.swap)+' MB swapped':''))
+   if(v.heat!==null)line(now,'Temperature',['normal','warm','hot','too hot'][v.heat]??'unknown');line(now,'Power',v.battery===null?'No battery':v.battery+'%'+(v.plugged?', plugged in':', on battery'));line(now,'Free disk space',size(v.free)+' of '+size(v.disk))
+   last.replaceChildren();if(!v.speeds.length)el(last,'p','No answers measured yet.','muted');else{let s=v.speeds,load=s.map(x=>x.load).filter(x=>typeof x==='number');line(last,'Latest',s.at(-1).speed+' tokens a second · '+s.at(-1).tokens+' tokens');line(last,'Middle of the last '+s.length,middle(s.map(x=>x.speed))+' tokens a second');if(load.length)line(last,'Loading the model',middle(load)+' s')}
+  }catch(e){if(pane===here){err.textContent=e.message;err.hidden=false}}}
+ const again=async()=>{await look();if(pane===here&&here.isConnected&&modal.open)setTimeout(again,3000)};again()
+}

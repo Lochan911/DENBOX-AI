@@ -1,0 +1,145 @@
+"""Model hub rules on made-up files, offline: integrity checks, compatibility, safe deletion, the active model."""
+import hashlib, json, os, pathlib, runpy, struct, tempfile
+
+here = pathlib.Path.cwd()
+M = runpy.run_path(str(here / 'models.py'))
+P = pathlib.Path
+SUP = dict(lm={'qwen3', 'llama'}, vlm={'qwen3_vl'})
+
+
+def tensors(path, n=64, pad=b''):
+    header = json.dumps({'w': dict(dtype='F32', shape=[n], data_offsets=[0, 4 * n])}).encode()
+    path.write_bytes(struct.pack('<Q', len(header)) + header + b'\0' * (4 * n) + pad)
+
+
+with tempfile.TemporaryDirectory() as d:
+    os.chdir(d)
+    # Safetensors headers: good, truncated, padded, garbage
+    tensors(P('ok.safetensors')); M['_check_safetensors'](P('ok.safetensors'))
+    for name, make in (('short', lambda p: p.write_bytes(P('ok.safetensors').read_bytes()[:-10])),
+                       ('padded', lambda p: tensors(p, pad=b'x')), ('junk', lambda p: p.write_bytes(os.urandom(64)))):
+        make(P(name + '.safetensors'))
+        try: M['_check_safetensors'](P(name + '.safetensors')); raise SystemExit('accepted ' + name)
+        except M['HubError']: pass
+
+    # A download stage whose shard does not match the published SHA-256 is rejected and the bad file removed
+    info = dict(repo='x/y', commit='a' * 40, size=0, files=[], download=[])
+    dl = M['Download'](info, lambda v: None)
+    dl.stage.mkdir(parents=True); tensors(dl.stage / 'model.safetensors')
+    good = hashlib.sha256((dl.stage / 'model.safetensors').read_bytes()).hexdigest()
+    f = dict(name='model.safetensors', size=(dl.stage / 'model.safetensors').stat().st_size, sha256=good, blob=None)
+    dl._verify(f)
+    with open(dl.stage / 'model.safetensors', 'r+b') as h: h.seek(40); h.write(b'\x01')
+    try: dl._verify(f); raise SystemExit('corrupt shard accepted')
+    except M['HubError'] as e: assert 'checksum' in str(e) and not (dl.stage / 'model.safetensors').exists()
+    # Small files are checked against their git blob id
+    (dl.stage / 'config.json').write_text('{"model_type": "qwen3"}')
+    raw = (dl.stage / 'config.json').read_bytes(); blob = hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()
+    dl._verify(dict(name='config.json', size=len(raw), sha256=None, blob=blob))
+    try: dl._verify(dict(name='config.json', size=len(raw), sha256=None, blob='0' * 40)); raise SystemExit('changed config accepted')
+    except M['HubError']: pass
+
+    # Compatibility decisions, with reasons
+    base = dict(files=[dict(name='model.safetensors', size=2 * 2**30)], size=2 * 2**30, gated=False, custom_code=False, model_type='qwen3')
+    assert M['compatibility'](base, SUP, {'model_type': 'qwen3'})[0] == 'supported'
+    assert M['compatibility'](base, SUP, {'model_type': 'qwen3_vl', 'vision_config': {}})[2] == 'vision'
+    s, why, _ = M['compatibility'](dict(base, custom_code=True), SUP, {'model_type': 'qwen3'}); assert s == 'incompatible' and 'program code' in why[0]
+    s, why, _ = M['compatibility'](dict(base, gated=True), SUP, {'model_type': 'qwen3'}); assert 'approval' in why[0]
+    s, why, _ = M['compatibility'](dict(base, files=[dict(name='pytorch_model.bin', size=1)]), SUP, {'model_type': 'qwen3'}); assert s == 'incompatible' and any('pickle' in w for w in why)
+    s, why, _ = M['compatibility'](base, SUP, {'model_type': 'mamba9'}); assert s == 'incompatible' and 'not supported' in why[0]
+    s, why, _ = M['compatibility'](dict(base, size=900 * 2**30), SUP, {'model_type': 'qwen3'}); assert s == 'incompatible' and 'GB' in why[-1]
+    assert M['compatibility'](dict(base, model_type=None), SUP, None)[0] == 'unknown'
+    # Memory estimate counts every weight (also for mixture-of-experts) plus the attention cache
+    cfg = dict(num_hidden_layers=36, num_key_value_heads=8, head_dim=128)
+    assert M['estimate'](dict(size=10 * 2**30), cfg, 8192) > M['estimate'](dict(size=10 * 2**30), None) > 10
+
+    # Only huggingface.co over HTTPS; names are validated
+    for bad in ('http://huggingface.co/api/models', 'https://evil.example/x', 'https://huggingface.co.evil.example/x'):
+        try: M['_get'](bad); raise SystemExit('fetched ' + bad)
+        except M['HubError']: pass
+    for name in ('../etc', 'a/b/c', 'a', 'a/..', ''):
+        try: M['details'](name); raise SystemExit('accepted ' + name)
+        except M['HubError']: pass
+
+    # Registry, active model, deletion only inside the models folder
+    assert M['active']() is None
+    try: M['set_active']('nope'); raise SystemExit('activated unknown model')
+    except M['HubError']: pass
+    folder = M['ROOT'] / 'x__y@aaaaaaaaaaaa'; folder.mkdir(parents=True); tensors(folder / 'model.safetensors')
+    M['update']('x__y@aaaaaaaaaaaa', repo='x/y', commit='a' * 40, path=str(folder), runtime='bundled', kind='text', state='INSTALLED', size=1)
+    try: M['set_active']('x__y@aaaaaaaaaaaa'); raise SystemExit('activated a model that did not pass its test answer')
+    except M['HubError']: pass
+    M['update']('x__y@aaaaaaaaaaaa', state='READY'); M['set_active']('x__y@aaaaaaaaaaaa')
+    assert M['active']()['key'] == 'x__y@aaaaaaaaaaaa' and json.loads(P('active-model.json').read_text())['runtime'] == 'bundled'
+    outside = P('precious'); outside.mkdir(); (outside / 'keep.txt').write_text('mine')
+    M['update']('evil', repo='e/v', path=str(outside), state='READY')
+    try: M['remove']('evil'); raise SystemExit('deleted outside the models folder')
+    except M['HubError']: assert (outside / 'keep.txt').exists()
+    try: M['remove']('local:j4n4/x'); raise SystemExit('deleted the owner checkpoint')
+    except M['HubError']: pass
+    assert M['remove']('x__y@aaaaaaaaaaaa') is True and not folder.exists() and M['active']() is None   # no silent switch afterwards
+    # Paths: no '..' or hidden parts, even in the middle
+    for bad in ('a/../../x.json', '../x.json', '.git/config', 'a/.hidden.json', '/abs.json'):
+        assert not M['SAFE_FILE'].match(bad), bad
+    assert M['SAFE_FILE'].match('sub/model-00001-of-00002.safetensors')
+    # A file without a published checksum or size is refused, not trusted
+    for f in (dict(name='config.json', size=len(raw), sha256=None, blob=None), dict(name='config.json', size=None, sha256=None, blob=blob)):
+        try: dl._verify(f); raise SystemExit('accepted a file that cannot be checked')
+        except M['HubError']: pass
+    # Quitting mid-download: the entry comes back as paused and can be discarded with its partial files
+    M['update']('q__r@bbbbbbbbbbbb', repo='q/r', commit='b' * 40, state='DOWNLOADING', path=str(M['ROOT'] / 'q__r@bbbbbbbbbbbb'))
+    (M['STAGING'] / 'q__r@bbbbbbbbbbbb').mkdir(parents=True); (M['STAGING'] / 'q__r@bbbbbbbbbbbb' / 'part').write_bytes(b'x')
+    M['recover'](); assert M['registry']()['q__r@bbbbbbbbbbbb']['state'] == 'PAUSED'
+    M['discard']('q__r@bbbbbbbbbbbb'); assert 'q__r@bbbbbbbbbbbb' not in M['registry']() and not (M['STAGING'] / 'q__r@bbbbbbbbbbbb').exists()
+    os.remove('active-model.json')
+
+    # Cloud choice is recorded as cloud, never as local
+    M['set_active'](cloud=dict(model='org/model', provider='HF')); assert M['active']()['runtime'] == 'cloud'
+    os.remove('active-model.json')
+
+    # Leftover partial downloads are cleaned, paused ones are kept
+    (M['STAGING'] / 'old@1').mkdir(parents=True); (M['STAGING'] / 'old@1' / 'f').write_bytes(b'x' * 100)
+    (M['STAGING'] / 'keep@2').mkdir(); M['update']('keep@2', state='PAUSED')
+    assert M['cleanup_partials']() == 100 and (M['STAGING'] / 'keep@2').exists()
+
+    # Importing a folder: refused when it needs repository code, accepted otherwise, never copied
+    imp = P('mine'); imp.mkdir(); tensors(imp / 'model.safetensors'); (imp / 'config.json').write_text('{"model_type": "qwen3"}'); (imp / 'tokenizer.json').write_text('{}')
+    key = M['import_folder'](imp, SUP); assert M['registry']()[key]['path'] == str(imp.resolve())
+    M['remove'](key); assert (imp / 'model.safetensors').exists() and key not in M['registry']()   # forgotten, never deleted
+    (imp / 'modeling_x.py').write_text('print(1)')     # a stray file nothing asks for: still never run, no longer a reason to refuse
+    key = M['import_folder'](imp, SUP); M['remove'](key)
+    (imp / 'config.json').write_text('{"model_type": "qwen3", "auto_map": {"AutoModel": "modeling_x.X"}}')
+    try: M['import_folder'](imp, SUP); raise SystemExit('imported a model needing custom code')
+    except M['HubError'] as e: assert 'Python code' in str(e)
+
+    # The owner's existing oMLX checkpoint stays the default until another is chosen
+    q = P('Qwen4-test'); q.mkdir(); (q / 'config.json').write_text('{"vision_config": {}}')
+    P('q4.json').write_text(json.dumps(dict(id='j4n4/Qwen4-test', sha='b' * 40, siblings=[dict(rfilename='config.json', size=21)])))
+    P('oMLX.app/Contents/MacOS').mkdir(parents=True); P('oMLX.app/Contents/MacOS/omlx-cluster-python').write_text('')
+    a = M['active'](); assert a['runtime'] == 'omlx' and a['kind'] == 'vision'
+    os.chdir(here)
+print('PASS models: file checks, corrupt and truncated weights, compatibility reasons, HTTPS-only, safe deletion, imports, active model')
+
+gib = 2**30
+space = M['download_space']
+assert space(3*gib, 5*gib) == dict(required=5*gib, shortfall=0)
+assert space(3*gib, 5*gib-1)['shortfall'] == 1
+assert space(3*gib, 4*gib, gib)['shortfall'] == 0
+assert space(3*gib, 0, 4*gib)['required'] == 2*gib
+print('PASS storage reserve, fresh and resumed downloads')
+
+choices = [
+    dict(tier='compact',repo='a/vision',min_gb=16,status='supported',storage={'shortfall':0}),
+    dict(tier='balanced',repo='a/text',min_gb=24,status='supported',storage={'shortfall':0}),
+    dict(tier='small',repo='a/light',min_gb=8,status='supported',storage={'shortfall':0}),
+]
+choose=M['recommended_repo']
+assert choose(choices,8)=='a/light'
+assert choose(choices,48)=='a/vision'
+choices[0]['storage']['shortfall']=1
+assert choose(choices,48)=='a/text'
+choices[1]['status']='unknown'
+assert choose(choices,48)=='a/light'
+choices[2]['status']='incompatible'
+assert choose(choices,48) is None
+print('PASS model defaults respect memory guidance, runtime support and free storage')

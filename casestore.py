@@ -1,0 +1,256 @@
+"""Storage for Harbor's legal case workspaces.
+
+Standard library only, so the same file runs under the app interpreter and the
+model interpreter. Everything lives in ./cases: one SQLite file plus an
+`originals` folder per case holding read-only copies of what was imported.
+
+Rules this module enforces:
+- An imported original is copied once, hashed, made read-only and never rewritten.
+- Text is stored per page and paragraph so every later claim can point at a passage.
+- A "fact" is only stored together with a verbatim quote found in its passage.
+"""
+import hashlib, json, os, re, shutil, sqlite3, time, unicodedata
+from pathlib import Path
+
+ROOT = Path('cases')
+EXTRACTOR = 'facts-v1'
+FACT_TYPES = ('incident', 'threat', 'injury', 'identity', 'date', 'relationship', 'political',
+              'religious', 'travel', 'official_response', 'other')
+
+SCHEMA = """
+create table if not exists cases(id integer primary key, name text unique not null, created real);
+create table if not exists documents(id integer primary key, case_id integer not null, label text,
+  filename text, sha256 text, bytes integer, category text, pages integer, added real, stored text,
+  note text default '', facts_version text default '', unique(case_id, sha256));
+create table if not exists passages(id integer primary key, doc_id integer not null, page integer,
+  para integer, text text);
+create index if not exists passages_by_doc on passages(doc_id, page, para);
+create virtual table if not exists passage_index using fts5(text, content='passages', content_rowid='id');
+create table if not exists facts(id integer primary key, case_id integer, doc_id integer,
+  passage_id integer, quote text, type text, date text, place text, actor text, summary text,
+  extractor text);
+create table if not exists analyses(id integer primary key, case_id integer, kind text, created real,
+  input_hash text, result text);
+create table if not exists settings(case_id integer, key text, value text, primary key(case_id, key));
+create table if not exists audit(id integer primary key, case_id integer, at real, event text, detail text);
+"""
+
+CATEGORY_HINTS = (
+    ('Immigration form', r'\bi-?589\b|\bform i-\d+|application for asylum'),
+    ('Immigration notice', r'\breceipt notice\b|\bnotice of action\b|\bi-797\b|notice to appear|biometrics'),
+    ('Witness declaration', r'witness (statement|declaration)|declaration of (?!the applicant)|affidavit of|i witnessed|i saw'),
+    ('Applicant declaration', r'personal (statement|declaration)|declaration of the applicant|my declaration|applicant.s declaration'),
+    ('Medical record', r'\bmedical\b|\bhospital\b|\bclinic\b|\bdiagnos|\bdischarge\b|\bphysician\b|\bx-ray\b'),
+    ('Police report', r'\bpolice\b|first information report|\bfir\b|incident report'),
+    ('Country-condition report', r'country (condition|report)|human rights (report|watch)|amnesty international'),
+    ('Legal authority', r'\bmatter of\b|\bf\.\s?(2d|3d|4th)\b|\bu\.s\.c\.|\bc\.f\.r\.'),
+    ('Correspondence', r'\bdear\b|\bsincerely\b|\bregards\b'),
+)
+
+
+def connect():
+    ROOT.mkdir(exist_ok=True)
+    os.chmod(ROOT, 0o700)
+    db = sqlite3.connect(ROOT / 'cases.db')
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    os.chmod(ROOT / 'cases.db', 0o600)
+    return db
+
+
+def norm(text):
+    """Normalise for quote matching: Unicode form, quote marks, dashes, whitespace."""
+    text = unicodedata.normalize('NFKC', str(text))
+    text = text.translate({0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"', 0x2013: '-', 0x2014: '-',
+                           0xa0: ' ', 0xad: None})
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def log(db, case_id, event, detail=''):
+    db.execute('insert into audit(case_id,at,event,detail) values(?,?,?,?)',
+               (case_id, time.time(), event, str(detail)[:500]))
+
+
+def case_id(db, name, create=True):
+    name = ' '.join(str(name).split())[:60]
+    row = db.execute('select id from cases where name=?', (name,)).fetchone()
+    if row:
+        return row['id']
+    if not create or not name:
+        return None
+    cid = db.execute('insert into cases(name,created) values(?,?)', (name, time.time())).lastrowid
+    log(db, cid, 'case created', name)
+    db.commit()
+    return cid
+
+
+def guess_category(filename, text):
+    probe = (filename + '\n' + text[:4000]).lower()
+    for label, pattern in CATEGORY_HINTS:
+        if re.search(pattern, probe):
+            return label
+    return 'Uncategorized'
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while block := handle.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def add_document(db, cid, source, filename, pages, note='', category=None):
+    """Copy `source` into the case as an immutable original and index its text.
+
+    `pages` is a list of pages, each a list of paragraph strings.
+    Returns (document row, True if newly added).
+    """
+    source = Path(source)
+    digest = sha256_file(source)
+    existing = db.execute('select * from documents where case_id=? and sha256=?', (cid, digest)).fetchone()
+    if existing:
+        return existing, False
+    number = db.execute('select count(*) from documents where case_id=?', (cid,)).fetchone()[0] + 1
+    label = f'D{number}'
+    folder = ROOT / str(cid) / 'originals'
+    folder.mkdir(parents=True, exist_ok=True)
+    stored = folder / f'{label}-{digest[:12]}{source.suffix.lower()}'
+    shutil.copyfile(source, stored)
+    os.chmod(stored, 0o400)
+    if sha256_file(stored) != digest:
+        raise IOError('Stored copy does not match the original')
+    text = '\n'.join(p for page in pages for p in page)
+    filename = Path(filename).name[:160]
+    doc_id = db.execute(
+        'insert into documents(case_id,label,filename,sha256,bytes,category,pages,added,stored,note) '
+        'values(?,?,?,?,?,?,?,?,?,?)',
+        (cid, label, filename, digest, source.stat().st_size, category or guess_category(filename, text), len(pages),
+         time.time(), str(stored), note)).lastrowid
+    for page_number, page in enumerate(pages, 1):
+        for para_number, para in enumerate(page, 1):
+            pid = db.execute('insert into passages(doc_id,page,para,text) values(?,?,?,?)',
+                             (doc_id, page_number, para_number, para)).lastrowid
+            db.execute('insert into passage_index(rowid,text) values(?,?)', (pid, para))
+    log(db, cid, 'document added', f'{label} {filename} sha256={digest}')
+    db.commit()
+    return db.execute('select * from documents where id=?', (doc_id,)).fetchone(), True
+
+
+def documents(db, cid):
+    return db.execute('select * from documents where case_id=? order by id', (cid,)).fetchall()
+
+
+def passages(db, doc_id):
+    return db.execute('select * from passages where doc_id=? order by page,para', (doc_id,)).fetchall()
+
+
+def ref(row):
+    """Human-readable pointer such as 'D2 p.3 ¶4'."""
+    return f"{row['label']} p.{row['page']} ¶{row['para']}"
+
+
+STOP = set('the and for that with this from have has had was were are not but you your his her their they them '
+           'what when where which who whom how why did does about into than then there here been being would '
+           'could should'.split())
+
+
+def search(db, cid, query, limit=12):
+    """Full-text search over a case's passages, best matches first."""
+    words = [w for w in re.findall(r'\w{3,}', query.lower()) if w not in STOP][:24]
+    if not words:
+        return []
+    match = ' OR '.join('"' + w.replace('"', '') + '"' for w in dict.fromkeys(words))
+    return db.execute(
+        'select p.id,p.page,p.para,p.text,d.label,d.filename,d.category from passage_index '
+        'join passages p on p.id=passage_index.rowid join documents d on d.id=p.doc_id '
+        'where passage_index match ? and d.case_id=? order by bm25(passage_index) limit ?',
+        (match, cid, limit)).fetchall()
+
+
+def facts(db, cid):
+    return db.execute(
+        'select f.*,d.label,d.filename,d.category,p.page,p.para,p.text as passage from facts f '
+        'join documents d on d.id=f.doc_id join passages p on p.id=f.passage_id '
+        'where f.case_id=? order by f.id', (cid,)).fetchall()
+
+
+def add_fact(db, cid, doc_id, passage, item):
+    """Store one extracted fact if its quote really occurs in the passage. Returns True if stored."""
+    quote = norm(item.get('quote', ''))
+    if len(quote) < 12 or quote not in norm(passage['text']):
+        return False
+    kind = item.get('type') if item.get('type') in FACT_TYPES else 'other'
+    field = lambda key, size: norm(item.get(key) or '')[:size]
+    db.execute('insert into facts(case_id,doc_id,passage_id,quote,type,date,place,actor,summary,extractor) '
+               'values(?,?,?,?,?,?,?,?,?,?)',
+               (cid, doc_id, passage['id'], quote[:400], kind, field('date', 60), field('place', 120),
+                field('actor', 160), field('summary', 400), EXTRACTOR))
+    return True
+
+
+def facts_hash(db, cid, extra=''):
+    """Fingerprint of the current evidence, used to reuse an analysis until evidence changes."""
+    ids = [str(r[0]) for r in db.execute('select id from facts where case_id=? order by id', (cid,))]
+    return hashlib.sha256((EXTRACTOR + '|' + ','.join(ids) + '|' + extra).encode()).hexdigest()
+
+
+def cached(db, cid, kind, input_hash):
+    row = db.execute('select result from analyses where case_id=? and kind=? and input_hash=? order by id desc limit 1',
+                     (cid, kind, input_hash)).fetchone()
+    return json.loads(row['result']) if row else None
+
+
+def latest(db, cid, kind):
+    row = db.execute('select result,input_hash from analyses where case_id=? and kind=? order by id desc limit 1',
+                     (cid, kind)).fetchone()
+    return (json.loads(row['result']), row['input_hash']) if row else (None, None)
+
+
+def save_analysis(db, cid, kind, input_hash, result):
+    db.execute('insert into analyses(case_id,kind,created,input_hash,result) values(?,?,?,?,?)',
+               (cid, kind, time.time(), input_hash, json.dumps(result)))
+    log(db, cid, 'analysis saved', kind)
+    db.commit()
+
+
+CHECKED_WORDS = set('one two three four five six seven eight nine ten eleven twelve twenty thirty forty fifty hundred thousand first second third '
+                    'january february march april may june july august september october november december monday tuesday wednesday '
+                    'thursday friday saturday sunday left right never always only'.split())
+OPENERS = set('the a an on in at after before during when while then later this that these those there it he she they we my his her their our '
+              'its i one two three because as although however also by for from with without to of and but or if so not no since until '
+              'according both each some several all any another other'.split())
+
+
+def unsupported(text, sources, allowed=()):
+    """Words in drafted `text` that its cited `sources` do not contain: every number, date word, side, name and quotation.
+    An empty list means the paragraph adds no such detail. This checks details, not meaning."""
+    source = norm(' '.join(sources)).lower()
+    words = set(re.findall(r"[^\W_]+", source)) | {w.lower() for w in allowed}
+    bad = []
+    for token in re.findall(r"[^\W_]+", norm(text)):
+        low = token.lower()
+        if low in words:
+            continue
+        if any(ch.isdigit() for ch in token):
+            if re.sub(r'(st|nd|rd|th)$', '', low) not in words:
+                bad.append(token)
+        elif low in CHECKED_WORDS:
+            bad.append(token)
+        elif token[0].isupper() and len(token) > 2 and low not in OPENERS:
+            bad.append(token)
+    for quoted in re.findall(r'"([^"]{12,})"', norm(text)):
+        if quoted.lower().rstrip('.,;:!? ') not in source:
+            bad.append('"' + quoted[:60] + '"')
+    return list(dict.fromkeys(bad))
+
+
+def find_quote(db, cid, quote, exclude_doc=None):
+    """Return references of every passage containing `quote` verbatim (after normalisation)."""
+    target = norm(quote)
+    hits = []
+    for row in db.execute('select p.page,p.para,p.text,d.label,d.id as doc_id from passages p '
+                          'join documents d on d.id=p.doc_id where d.case_id=?', (cid,)):
+        if row['doc_id'] != exclude_doc and target in norm(row['text']):
+            hits.append(ref(row))
+    return hits

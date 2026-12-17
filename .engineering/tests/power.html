@@ -1,0 +1,20 @@
+<script>
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms)),until=async(f,what,ms=20000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(50)}}
+ const pick=(n,v)=>{let s=pane.querySelector('select[aria-label="'+n+'"]');if(![...s.options].some(o=>o.value===v))throw Error(n+' has no '+v);s.value=v;s.onchange()}
+ const ask=async t=>{let n=rows.length;fill(t);go.click();await until(()=>rows.length>n&&rows.at(-1)[2]!==null&&!busy,'answer to '+t)}
+ try{
+  await until(()=>all.length,'load');settings('Performance');const shown=()=>pane.innerText
+  await until(()=>shown().includes('Memory in use'),'readings')
+  for(const t of ['Processor','Graphics','Memory pressure','Power','Free disk space','No answers measured yet'])if(!shown().includes(t))throw Error('missing '+t+': '+shown())
+  if(/NaN|undefined|null/.test(shown()))throw Error('a reading is not readable: '+shown())
+  post('snapshot',{file:'shot-performance'});await wait(500)
+  pick('Performance mode','Maximum performance');await wait(500);if(!shown().includes('stays awake'))throw Error('the mode is not explained: '+shown());modal.close();await ask('One')
+  settings('Performance');await until(()=>shown().includes('61.5 tokens a second'),'speed of the last answer');if(!shown().includes('2.5 s'))throw Error('load time missing')
+  pick('Look at videos','Quick');pick('Performance mode','Battery saver');modal.close();await wait(200);await ask('Two');setPref('depth','Deep');await wait(200);await ask('Three')
+  settings('Performance');await wait(300);if(pane.querySelector('select').value!=='Battery saver')throw Error('the mode was not kept')
+  let c=pane;settings('About');await wait(3500);if(!pane.innerText.includes('Version')&&pane===c)throw Error('the page did not change')
+  post('test',{result:'PASS Performance page: real readings, modes explained and kept, speed of answers'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

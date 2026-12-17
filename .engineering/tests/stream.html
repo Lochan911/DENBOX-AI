@@ -1,0 +1,59 @@
+<script>
+(async()=>{
+ const until=async(test,label)=>{
+  for(let i=0;i<100;i++){if(test())return;await new Promise(r=>setTimeout(r,40))}
+  throw Error(label+' '+statusText.textContent)
+ }
+ const button=name=>thread.querySelector('button[aria-label="'+name+'"]')
+ try{
+  await until(()=>all.length,'startup')
+  fill('Explain the tides');go.click()
+  await until(()=>busy&&thread.innerText.includes('Partial tide 🌊'),'stream')
+  if(go.getAttribute('aria-label')!=='Stop'||!statusText.textContent.includes('Generating'))throw Error('missing generation status')
+  go.click()
+  if(!go.disabled||go.getAttribute('aria-label')!=='Stopping…')throw Error('stop not acknowledged')
+  await until(()=>!busy&&button('Continue')&&button('Regenerate'),'stop')
+  if(!thread.innerText.includes('Partial tide 🌊'))throw Error('partial lost')
+  const rated=(label,state)=>button(label)?.getAttribute('aria-pressed')===String(state)
+  button('Helpful').click()
+  await until(()=>rated('Helpful',true),'vote stopped version')
+  button('Regenerate').click()
+  await until(()=>!busy&&thread.innerText.includes('Replacement complete')&&button('Previous version'),'retry')
+  if(!rated('Helpful',false))throw Error('vote carried into new version')
+  button('Unhelpful').click()
+  await until(()=>rated('Unhelpful',true),'vote regenerated version')
+  button('Previous version').click()
+  await until(()=>button('Continue')&&thread.innerText.includes('Partial tide 🌊'),'previous')
+  if(!rated('Helpful',true)||!rated('Unhelpful',false))throw Error('first vote missing')
+  button('Next version').click()
+  await until(()=>thread.innerText.includes('Replacement complete'),'next')
+  if(!rated('Unhelpful',true))throw Error('second vote missing')
+  button('Unhelpful').click()
+  await until(()=>rated('Unhelpful',false),'clear vote')
+  const parent=current
+  button('Branch here').click()
+  const links=document.getElementById('branchLinks')
+  await until(()=>current!==parent&&links.querySelector('[aria-label^="Parent"]'),'branch')
+  const child=current
+  if(!thread.innerText.includes('Replacement complete'))throw Error('wrong branch version')
+  receive({feedbackRoom:parent,feedback:[[rows[0][0],1]]})
+  if(!rated('Helpful',false))throw Error('late reply marked a different room')
+  fill('Branch draft')
+  links.querySelector('button').click()
+  await until(()=>current===parent&&links.querySelector('[aria-label^="Branch"]'),'back to parent')
+  if(q.value)throw Error('draft leaked to parent')
+  links.querySelector('button').click()
+  await until(()=>current===child&&q.value==='Branch draft','reopen branch')
+  for(const format of ['HTML','JSON']){
+   options(current,new MouseEvent('contextmenu'))
+   const action=document.querySelector('#menu [aria-label="Export as '+format+'"]')
+   if(!action||action.getAttribute('role')!=='menuitem')throw Error('missing export command '+format)
+   action.click()
+   await until(()=>notice.textContent.includes(format==='HTML'?'as HTML':'Exported 1'),'export '+format)
+  }
+  post('importChats')
+  await until(()=>all.length===3&&notice.textContent.includes('Imported 1'),'import')
+  post('test',{result:'PASS streaming stop and retry'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

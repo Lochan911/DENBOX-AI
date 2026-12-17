@@ -1,0 +1,36 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=30000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const ctl=t=>[...modal.querySelectorAll('button')].find(b=>b.textContent.trim()===t)
+const heard=t=>notice.textContent.includes(t)
+async function run(){
+ await until(()=>all.length!==undefined,'load')
+ settings('General');await until(()=>modal.open&&ctl('Back up chats, files and cases…'),'General page')
+ check('Preferences has a backup button',ctl('Back up chats, files and cases…'));check('Preferences has a restore button',ctl('Restore from a backup…'))
+ await snap('backup-prefs')
+ ctl('Back up chats, files and cases…').click();await until(()=>heard('Backup saved'),'backup saved')
+ check('backup reports what it saved',heard('chat(s)')&&heard('message(s)')&&heard('not included'),notice.textContent)
+ // Data changed after the backup: a file and a message that the restore must set aside.
+ post('harness',{page:'after-backup.md',text:'made after the backup'});await until(()=>heard('page ready'),'changed')
+ // Failure path: not a backup. Refused, nothing asked, nothing changed.
+ post('backupRestore',{from:'not-a-backup.zip'});await until(()=>heard('Nothing was changed'),'refused')
+ check('a file that is not a backup is refused',heard('not a readable .zip')&&!modal.open,notice.textContent)
+ // Cancel: checked, then cancelled.
+ settings('General');await until(()=>modal.open&&ctl('Restore from a backup…'),'General again')
+ ctl('Restore from a backup…').click();await until(()=>modal.open&&modal.querySelector('h2')?.textContent==='Restore this backup?','confirmation')
+ check('confirmation says what is in the backup',/chat\(s\).*message\(s\).*file\(s\)/.test(modal.textContent),modal.textContent)
+ check('confirmation says nothing is deleted',modal.textContent.includes('Nothing is deleted'))
+ check('the working message is gone once the check is done',notice.hidden||!notice.textContent.startsWith('Working on the backup'),notice.textContent)
+ await snap('backup-confirm')
+ ctl('Cancel').click();await until(()=>heard('Restore cancelled'),'cancelled')
+ check('cancel leaves everything as it was',heard('Nothing was changed'))
+ // The real restore.
+ settings('General');await until(()=>modal.open&&ctl('Restore from a backup…'),'General third')
+ ctl('Restore from a backup…').click();await until(()=>modal.open&&ctl('Restore and reopen'),'confirmation again')
+ ctl('Restore and reopen').click();await until(()=>heard('Quit DENBOX AI and open it again'),'ready')
+ check('development copy asks to reopen to finish',true,notice.textContent)
+}
+run().catch(e=>check('finished',false,e.message)).finally(()=>post('test',{result:JSON.stringify(log)}))
+</script>

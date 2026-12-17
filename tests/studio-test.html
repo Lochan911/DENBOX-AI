@@ -1,0 +1,33 @@
+<script>
+const originalReceive=receive,request=REQUEST_HERE
+let stage=0,queue=[],expect='',done=[],started=Date.now()
+function endTest(ok,msg){post('test',{result:JSON.stringify({ok,msg,done,elapsed:Date.now()-started})})}
+function nextFile(){
+ if(!queue.length)return endTest(true,'previews loaded')
+ expect=queue.shift();selected=expect
+ post('preview',{name:expect})
+}
+receive=function(v){
+ originalReceive(v)
+ if(v.rows && !stage){
+  stage=1
+  if(!v.rows.length||!chat.innerText.includes('lighthouse'))return endTest(false,'history')
+  post('ask',{q:request})
+ }else if(v.rows && stage===1 && !busy && v.rows.at(-1)[1]===request){
+  queue=JSON.parse(v.rows.at(-1)[3])
+  if(!queue.length)return endTest(false,v.rows.at(-1)[2].slice(0,100))
+  stage=2
+  setTimeout(nextFile,450)
+ }else if(v.url && v.name===expect){
+  const a=preview.lastElementChild
+  if(!a)return endTest(false,'no preview')
+  let timer=setInterval(()=>{
+   if(a.tagName==='IMG' && a.naturalWidth>0 || ['VIDEO','AUDIO'].includes(a.tagName)&&a.duration>0 || a.tagName==='IFRAME'&&a.dataset.ok){
+    clearInterval(timer);done.push([expect,a.tagName,a.duration||a.naturalWidth||a.dataset.ok]);nextFile()
+   }
+  },100)
+  a.onload=()=>a.dataset.ok='loaded'
+ }
+}
+setTimeout(()=>endTest(false,'timeout '+expect),220000)
+</script>

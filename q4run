@@ -1,0 +1,12 @@
+#!/bin/zsh
+# Starts a model worker with the interpreter for the model chosen in the app:
+# the owner's oMLX installation for their oMLX checkpoint, otherwise DENBOX's own bundled runtime.
+unset PYTHONPATH
+R=omlx
+[[ -f active-model.json ]] && R=$(/usr/bin/plutil -extract runtime raw -o - active-model.json 2>/dev/null || echo omlx)
+# One answer with another model (Answer again with): the model is given to this process alone.
+[[ -n "$HARBOR_MODEL" ]] && R=$(print -r -- "$HARBOR_MODEL" | /usr/bin/plutil -extract runtime raw -o - - 2>/dev/null || echo omlx)
+if [[ "$R" == bundled || "$R" == cloud ]]; then
+  exec ./denbox-runtime/bin/python3 -s "$@"
+fi
+exec oMLX.app/Contents/MacOS/omlx-cluster-python -s "$@"

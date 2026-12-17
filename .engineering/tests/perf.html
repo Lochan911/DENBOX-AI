@@ -1,0 +1,31 @@
+<script>
+// Measurement tool: times page work with performance.now(). The window is off screen, so these are script and layout
+// times (layout forced by reading offsetHeight), not frame times.
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ const timed=fn=>{const t=performance.now();fn();document.body.offsetHeight;return +(performance.now()-t).toFixed(1)}
+ const median=a=>a.slice().sort((x,y)=>x-y)[a.length>>1]
+ for(let i=0;i<200&&!all.length;i++)await wait(25)
+ const out={page_ready_ms:+performance.now().toFixed(0),chats_listed:all.length}
+ post('error',{text:'PERF-UP'})
+ out.open_preferences_ms=median([1,2,3,4,5].map(()=>{const v=timed(()=>settings('General'));modal.close();return v}))
+ out.switch_preferences_page_ms=median(['Memory','Prompts','Privacy','Shortcuts','About'].map(p=>timed(()=>settings(p))));modal.close()
+ out.open_commands_ms=median([1,2,3,4,5].map(()=>{const v=timed(()=>palette());modal.close();return v}))
+ // time from the keystroke until the chat list last changed (includes the page's own typing delay)
+ const searchOnce=q=>new Promise(done=>{const t=performance.now();let last=t,seen=false,idle
+  const ob=new MutationObserver(()=>{last=performance.now();seen=true;clearTimeout(idle);idle=setTimeout(finish,400)})
+  const finish=()=>{ob.disconnect();document.body.offsetHeight;done(+(last-t).toFixed(0))}
+  ob.observe(rooms,{childList:true,subtree:true,characterData:true});idle=setTimeout(finish,3000);find.value=q;find.oninput()})
+ const hits=[],misses=[]
+ for(const q of ['harbours','tide tables','room 150','Synthetic chat 0','bold'])hits.push(await searchOnce(q))
+ out.search_hit_ms_median=median(hits);out.search_hit_ms_max=Math.max(...hits)
+ for(const q of ['zzzz nothing','qqqq','xxyyzz'])misses.push(await searchOnce(q))
+ out.search_miss_ms_median=median(misses);out.search_miss_ms_max=Math.max(...misses)
+ find.value='';find.oninput();await wait(400)
+ out.type_100_chars_ms=timed(()=>{for(let i=0;i<100;i++)fill('x'.repeat(i+1))})
+ out.dom_nodes=document.getElementsByTagName('*').length
+ post('error',{text:'PERF-READY '+JSON.stringify(out)})
+ await wait(/*HOLD*/15500)
+ post('test',{result:'PASS perf'})
+})()
+</script>

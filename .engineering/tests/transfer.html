@@ -1,0 +1,19 @@
+<script>
+(async()=>{
+ const wait=ms=>new Promise(ok=>setTimeout(ok,ms))
+ try{
+  for(let i=0;i<60&&!all.length;i++)await wait(50)
+  settings('Model')
+  const key='fixture__Small@abc'
+  for(let i=0;i<80&&!pane.querySelector('progress');i++)await wait(50)
+  const bar=pane.querySelector('progress')
+  if(!bar||bar.hidden||bar.max!==1000||bar.value!==450)throw Error('missing progress after opening Preferences')
+  if(!bar.getAttribute('aria-label')?.includes('Small'))throw Error('unnamed progress')
+  hubReceive({key,state:'DOWNLOADING',done:510,total:1000,speed:20})
+  if(bar.value!==510||!pane.innerText.includes('51%'))throw Error('progress stalled')
+  hubReceive({key,state:'VERIFYING',done:1000,total:1000})
+  if(!pane.innerText.includes('Checking files'))throw Error('missing verification phase')
+  post('test',{result:'PASS active transfer progress'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>

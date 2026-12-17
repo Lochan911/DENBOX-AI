@@ -1,0 +1,30 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=30000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const ctl=t=>[...(modal.open?modal:document).querySelectorAll('button')].find(b=>b.textContent.trim()===t)
+const heard=t=>notice.textContent.includes(t)
+const boxes=()=>[...modal.querySelectorAll('input[type=checkbox]')]
+async function open_(){settings('Privacy');await until(()=>modal.open&&ctl('Remove data from this Mac…'),'Privacy page');ctl('Remove data from this Mac…').click();await until(()=>modal.querySelector('h2')?.textContent==='Remove data from this Mac?','dialog')}
+async function run(){
+ await until(()=>all.length!==undefined,'load')
+ post('harness',{page:'made-before-removal.md',text:'a file made in a chat'});await until(()=>heard('page ready'),'made')
+ await open_()
+ let b=boxes();check('four kinds of data offered, none ticked',b.length===4&&b.every(c=>!c.checked),b.map(c=>c.value+':'+c.checked))
+ check('the remove button is off until something is ticked',ctl('Move to Trash and reopen')?.disabled===true)
+ check('the dialog says what is never touched and how to uninstall',/Never touched: AI engines and models linked/.test(modal.textContent)&&/drag DENBOX AI from Applications to the Trash/.test(modal.textContent),modal.textContent)
+ check('the dialog shows sizes',/(MB|under 1 MB|nothing stored)/.test(modal.textContent))
+ check('a backup can be made first',!!ctl('Back up first…'))
+ b.find(c=>c.value==='chats').click();await wait(100)
+ check('ticking chats warns plainly',!modal.querySelector('.toolerror').hidden&&ctl('Move to Trash and reopen').disabled===false)
+ await snap('erase-dialog')
+ ctl('Cancel').click();await wait(400)
+ check('cancel closes it and asks nothing more',!modal.open)
+ await open_()
+ boxes().find(c=>c.value==='chats').click();boxes().find(c=>c.value==='logs').click();await wait(100)
+ ctl('Move to Trash and reopen').click();await until(()=>heard('finish removing'),'confirmed')
+ check('the development copy asks to reopen',heard('Quit DENBOX AI and open it again'),notice.textContent)
+}
+run().catch(e=>check('script',false,e.message)).finally(()=>post('test',{result:JSON.stringify(log)}))
+</script>

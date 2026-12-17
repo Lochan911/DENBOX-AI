@@ -1,0 +1,818 @@
+"""Connections to outside tools (MCP), skills and plugins.
+
+- Nothing here starts by itself. A program or web address is contacted only when the owner tests it or approves a call.
+- A program runs in a macOS sandbox: it cannot read the home folder or the app's data, and has no network unless the owner allows it.
+- The model sees only tools the owner switched on. If a tool's description or inputs change later, it is refused until reviewed.
+- Passwords and tokens are kept in the macOS Keychain, never in the database, the log or the model's text.
+- A plugin is a folder of skills, prompts and connections. It is copied in switched off, and blocked if its files change.
+"""
+import contextlib, ctypes, ctypes.util, hashlib, http.client, json, os, pathlib, re, runpy, shlex, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
+
+P = pathlib.Path
+VERSION = '2025-06-18'
+KNOWN = ('2025-06-18', '2025-03-26', '2024-11-05')
+BIG = 4_000_000
+PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+ASK = {'type': 'object', 'properties': {}}
+
+
+class Trouble(Exception):
+    """Something the owner can read."""
+
+
+# ---- secrets
+
+class Vault:
+    """macOS Keychain items under one service name. `path` selects another keychain, for tests."""
+    SERVICE = b'DENBOX AI connection'
+
+    def __init__(self, path=None, password=b'test'):
+        self.lib = ctypes.CDLL(ctypes.util.find_library('Security'))
+        self.free = ctypes.CDLL(ctypes.util.find_library('CoreFoundation')).CFRelease
+        self.free.argtypes = [ctypes.c_void_p]
+        self.chain = None
+        if path:
+            self.chain = ctypes.c_void_p()
+            if os.path.exists(path):
+                code = self.lib.SecKeychainOpen(os.fsencode(path), ctypes.byref(self.chain)) or self.lib.SecKeychainUnlock(self.chain, ctypes.c_uint32(len(password)), password, ctypes.c_bool(True))
+            else:
+                code = self.lib.SecKeychainCreate(os.fsencode(path), ctypes.c_uint32(len(password)), password, ctypes.c_bool(False), None, ctypes.byref(self.chain))
+            if code:
+                raise Trouble('Test keychain failed (%d).' % code)
+
+    def find(self, account, value=False):
+        n, data, item, a = ctypes.c_uint32(), ctypes.c_void_p(), ctypes.c_void_p(), account.encode()
+        code = self.lib.SecKeychainFindGenericPassword(self.chain, ctypes.c_uint32(len(self.SERVICE)), self.SERVICE, ctypes.c_uint32(len(a)), a, ctypes.byref(n) if value else None, ctypes.byref(data) if value else None, ctypes.byref(item))
+        if code == -25300:
+            return None, None
+        if code:
+            raise Trouble('The Keychain did not allow this (%d).' % code)
+        text = None
+        if value:
+            text = ctypes.string_at(data, n.value).decode()
+            self.lib.SecKeychainItemFreeContent(None, data)
+        return item, text
+
+    def get(self, account):
+        item, text = self.find(account, True)
+        if item:
+            self.free(item)
+        return text
+
+    def put(self, account, text):
+        a, b = account.encode(), text.encode()
+        item, _ = self.find(account)
+        if item:
+            code = self.lib.SecKeychainItemModifyAttributesAndData(item, None, ctypes.c_uint32(len(b)), b)
+            self.free(item)
+        else:
+            code = self.lib.SecKeychainAddGenericPassword(self.chain, ctypes.c_uint32(len(self.SERVICE)), self.SERVICE, ctypes.c_uint32(len(a)), a, ctypes.c_uint32(len(b)), b, None)
+        if code:
+            raise Trouble('The Keychain did not save this (%d).' % code)
+
+    def drop(self, account):
+        item, _ = self.find(account)
+        if item:
+            self.lib.SecKeychainItemDelete(item)
+            self.free(item)
+
+
+# ---- reaching a server
+
+def fence(home, data, reads=(), writes=(), net=False):
+    """Sandbox rules for one connected program. Later rules win."""
+    q = lambda p: json.dumps(str(p), ensure_ascii=False)
+    user, app = P.home(), P('.').resolve()
+    return '\n'.join([
+        '(version 1)', '(allow default)', '(deny network*)', '(deny appleevent-send)', '(deny job-creation)',
+        '(deny process-exec %s)' % ' '.join('(literal "%s")' % p for p in ('/usr/bin/open', '/usr/bin/osascript', '/bin/launchctl', '/usr/bin/security', '/usr/bin/sandbox-exec', '/usr/bin/sudo', '/usr/bin/crontab', '/usr/bin/at')),
+        '(deny mach-lookup (global-name-prefix "com.apple.coreservices.") (global-name-prefix "com.apple.lsd") (global-name-prefix "com.apple.securityd") (global-name "com.apple.SecurityServer") (global-name-prefix "com.apple.pasteboard") (global-name-prefix "com.apple.tccd"))',
+        '(deny signal)', '(allow signal (target same-sandbox))',
+        *(['(allow network-outbound (remote tcp "*:443") (remote tcp "*:80") (literal "/private/var/run/mDNSResponder"))', '(deny network-outbound (remote ip "localhost:*"))'] if net else []),
+        '(deny file-write*)', '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+        f'(deny file-read* (subpath {q(user)}) (subpath {q(app)}))', f'(allow file-read-metadata (subpath {q(user)}) (subpath {q(app)}))',
+        *(f'(allow file-read* (subpath {q(user / d)}))' for d in ('.cargo', '.rustup', '.nvm', '.pyenv', '.rbenv', '.local/bin', '.local/share/uv')),
+        f'(allow file-read* (subpath {q(pathlib.Path(sys.base_prefix).resolve())}))',  # DENBOX's own Python runtime, read-only
+        *(f'(allow file-read* (subpath {q(r)}))' for r in (*reads, *writes, data, home)),
+        *(f'(allow file-write* (subpath {q(w)}))' for w in (*writes, data, home)),
+        '(deny file-write* (regex #"/\\.git/(hooks|config)"))',
+        '(deny file-read-data (regex #"/(\\.env(\\.(local|production|development|staging|test))*|\\.netrc|\\.npmrc|\\.pypirc|id_rsa|id_ed25519|id_ecdsa)$") (regex #"\\.(pem|p12|pfx)$"))'] )
+
+
+def program(name):
+    """The full path of a command, looked up only in the usual program folders."""
+    if '/' in name:
+        p = P(name)
+        if p.is_absolute() and p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        raise Trouble('There is no program at %s.' % name)
+    found = shutil.which(name, path=PATH + ':' + str(P.home() / '.local/bin'))
+    if not found:
+        raise Trouble('The program “%s” is not installed on this Mac, or not in a usual place. Write its full path.' % name)
+    return found
+
+
+class Program:
+    """A server started as a program, speaking one JSON message per line."""
+    def __init__(self, argv, env, rules, cwd):
+        self.temp = tempfile.TemporaryDirectory(prefix='denbox-tool-')
+        folder = P(self.temp.name).resolve()
+        (folder / 'rules.sb').write_text(rules)
+        self.errors = open(folder / 'errors', 'w+b')
+        self.replies, self.news, self.ended, self.lock = {}, threading.Condition(), False, threading.Lock()
+        self.p = subprocess.Popen(['/usr/bin/sandbox-exec', '-f', str(folder / 'rules.sb'), program(argv[0]), *argv[1:]], cwd=cwd, env=env, stdin=-1, stdout=-1, stderr=self.errors, start_new_session=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            while line := self.p.stdout.readline(BIG + 1):
+                if len(line) > BIG:
+                    break
+                with contextlib.suppress(ValueError):
+                    v = json.loads(line)
+                    for m in v if isinstance(v, list) else [v]:
+                        self.take(m)
+        except (OSError, ValueError):
+            pass
+        with self.news:
+            self.ended = True
+            self.news.notify_all()
+
+    def take(self, m):
+        if not isinstance(m, dict):
+            return
+        if 'method' in m:
+            if 'id' in m:   # the server asks us something: only a ping is answered
+                self.write(dict(jsonrpc='2.0', id=m['id'], **(dict(result={}) if m['method'] == 'ping' else dict(error=dict(code=-32601, message='Not supported')))))
+        elif 'id' in m:
+            with self.news:
+                self.replies[m['id']] = m
+                self.news.notify_all()
+
+    def write(self, m):
+        try:
+            with self.lock:
+                self.p.stdin.write(json.dumps(m).encode() + b'\n')
+                self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass  # its end is noticed by the reader
+
+    def ask(self, m, seconds, stop):
+        self.write(m)
+        if 'id' not in m:
+            return None
+        end = time.time() + seconds
+        with self.news:
+            while m['id'] not in self.replies:
+                if stop.is_set():
+                    raise Trouble('Stopped.')
+                if self.ended:
+                    raise Trouble('The program ended. ' + self.tail())
+                if time.time() > end:
+                    raise Trouble('The program did not answer within %d seconds. %s' % (seconds, self.tail()))
+                if self.errors.seek(0, 2) > 20_000_000:
+                    raise Trouble('The program printed too much.')
+                self.news.wait(.2)
+            return self.replies.pop(m['id'])
+
+    def tail(self):
+        try:
+            size = self.errors.seek(0, 2)
+            self.errors.seek(max(0, size - 500))
+            text = self.errors.read().decode('utf-8', 'replace').strip()
+        except (OSError, ValueError):
+            text = ''
+        return 'It said: ' + text if text else ''
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.p.stdin.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.p.wait(timeout=.5)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.p.pid, signal.SIGKILL)  # also anything it left running
+        self.p.wait()
+        self.errors.close()
+        self.temp.cleanup()
+
+
+def endpoint(url):
+    """(url, host, port, local). https anywhere public, or plain http on this Mac only."""
+    url = str(url).strip()
+    p = urllib.parse.urlsplit(url)
+    try:
+        host, port = p.hostname, p.port
+    except ValueError:
+        raise Trouble('That is not a web address.')
+    if p.scheme == 'http' and host in ('127.0.0.1', 'localhost') and p.username is None:
+        return url, '127.0.0.1', port or 80, True
+    page = runpy.run_path('webpage.py')
+    try:
+        url, host = page['address'](url)
+    except page['Refused'] as e:
+        raise Trouble(str(e).replace('Only https addresses can be read.', 'Use an https address, or http://127.0.0.1 for a server on this Mac.'))
+    return url, host, 443, False
+
+
+class Site:
+    """A server at a web address. Redirects are not followed, so a token cannot be carried elsewhere."""
+    def __init__(self, url, token):
+        self.url, self.host, self.port, self.local = endpoint(url)
+        self.token, self.session, self.version = token, None, None
+        p = urllib.parse.urlsplit(self.url)
+        self.path = (p.path or '/') + ('?' + p.query if p.query else '')
+
+    def open(self, seconds):
+        if self.local:
+            return http.client.HTTPConnection('127.0.0.1', self.port, timeout=seconds)
+        page = runpy.run_path('webpage.py')
+        try:
+            ip = page['public'](self.host)
+        except page['Refused'] as e:
+            raise Trouble(str(e))
+        c = http.client.HTTPSConnection(self.host, 443, timeout=seconds)
+        context = ssl.create_default_context(cafile='/etc/ssl/cert.pem')
+        def connect():
+            c.sock = context.wrap_socket(socket.create_connection((ip, 443), 15), server_hostname=self.host)
+            c.sock.settimeout(seconds)
+        c.connect = connect
+        return c
+
+    def ask(self, m, seconds, stop):
+        head = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'User-Agent': 'mcp-client'}
+        if self.token:
+            head['Authorization'] = 'Bearer ' + self.token
+        if self.session:
+            head['Mcp-Session-Id'] = self.session
+        if self.version:
+            head['MCP-Protocol-Version'] = self.version
+        c, done = self.open(seconds), threading.Event()
+        def watch():
+            end = time.time() + seconds
+            while not done.wait(.2):
+                if stop.is_set() or time.time() > end:
+                    with contextlib.suppress(OSError, AttributeError):
+                        c.sock.shutdown(socket.SHUT_RDWR)
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            c.request('POST', self.path, json.dumps(m).encode(), head)
+            r = c.getresponse()
+            if r.status in (401, 403):
+                raise Trouble('The site refused access (%d). Check the access token. Signing in through a browser is not supported.' % r.status)
+            if 300 <= r.status < 400:
+                raise Trouble('The site redirects to another address. Enter the final address instead.')
+            if r.status not in (200, 202):
+                raise Trouble('The site answered with error %d.' % r.status)
+            session = r.getheader('Mcp-Session-Id')
+            if session and re.fullmatch(r'[\x21-\x7e]{1,500}', session):
+                self.session = session
+            if 'id' not in m or r.status == 202:
+                return None
+            if 'text/event-stream' in (r.getheader('Content-Type') or ''):
+                seen, data = 0, []
+                while line := r.readline(BIG):
+                    seen += len(line)
+                    if seen > BIG:
+                        raise Trouble('The answer was too large.')
+                    line = line.decode('utf-8', 'replace').rstrip('\r\n')
+                    if line.startswith('data:'):
+                        data.append(line[5:].lstrip())
+                    elif not line and data:
+                        v, data = json.loads('\n'.join(data)), []
+                        for x in v if isinstance(v, list) else [v]:
+                            if x.get('id') == m['id'] and 'method' not in x:
+                                return x
+                raise Trouble('The site closed the connection without an answer.')
+            raw = r.read(BIG + 1)
+            if len(raw) > BIG:
+                raise Trouble('The answer was too large.')
+            v = json.loads(raw)
+            return next((x for x in v if x.get('id') == m['id']), {}) if isinstance(v, list) else v
+        except (OSError, http.client.HTTPException, ValueError, AttributeError) as e:
+            raise Trouble('Stopped.' if stop.is_set() else 'The site could not be used: %s.' % (str(e)[:200] or type(e).__name__))
+        finally:
+            done.set()
+            c.close()
+
+    def close(self):
+        pass
+
+
+class Client:
+    """One open connection, after the greeting."""
+    def __init__(self, way, stop):
+        self.way, self.stop, self.n = way, stop, 0
+        v = self.ask('initialize', dict(protocolVersion=VERSION, capabilities={}, clientInfo=dict(name='mcp-client', version='1')), 60)
+        if v.get('protocolVersion') not in KNOWN:
+            raise Trouble('It speaks a version of MCP this app does not know.')
+        if isinstance(way, Site):
+            way.version = v['protocolVersion']
+        self.server = str((v.get('serverInfo') or {}).get('name', ''))[:80]
+        way.ask(dict(jsonrpc='2.0', method='notifications/initialized'), 15, stop)
+
+    def ask(self, method, params, seconds):
+        self.n += 1
+        m = self.way.ask(dict(jsonrpc='2.0', id=self.n, method=method, params=params), seconds, self.stop)
+        if not isinstance(m, dict) or 'error' in m or not isinstance(m.get('result'), dict):
+            e = m.get('error') if isinstance(m, dict) else None
+            raise Trouble('It answered with an error: ' + str(e.get('message', '') if isinstance(e, dict) else 'no result')[:400])
+        return m['result']
+
+    def tools(self):
+        found, cursor = [], None
+        for _ in range(20):
+            v = self.ask('tools/list', dict(cursor=cursor) if cursor else {}, 60)
+            found += v.get('tools') or []
+            cursor = v.get('nextCursor')
+            if not cursor or len(found) > 300:
+                break
+        return [t for t in map(describe, found[:300]) if t]
+
+    def call(self, name, args):
+        v = self.ask('tools/call', dict(name=name, arguments=args), 180)
+        parts = []
+        for c in v.get('content') or []:
+            if not isinstance(c, dict):
+                continue
+            if c.get('type') == 'text':
+                parts.append(str(c.get('text', '')))
+            elif c.get('type') == 'resource' and isinstance(c.get('resource'), dict) and 'text' in c['resource']:
+                parts.append(str(c['resource']['text']))
+            else:
+                parts.append('[%s left out: only text is passed on]' % str(c.get('type', 'something'))[:30])
+        if not parts and v.get('structuredContent') is not None:
+            parts.append(json.dumps(v['structuredContent'], ensure_ascii=False))
+        return '\n'.join(parts)[:60000] or '[no text]', bool(v.get('isError'))
+
+
+def describe(t):
+    """Keeps what the owner reviews and the model is told, with a fingerprint of exactly that."""
+    if not isinstance(t, dict) or not re.fullmatch(r'[\w./:-]{1,100}', str(t.get('name', ''))):
+        return None
+    schema = t.get('inputSchema') if isinstance(t.get('inputSchema'), dict) else ASK
+    core = dict(name=t['name'], about=str(t.get('description') or '')[:4000], schema=schema)
+    raw = json.dumps(core, sort_keys=True)
+    return None if len(raw) > 60000 else dict(core, hash=hashlib.sha256(raw.encode()).hexdigest())
+
+
+def brief(schema):
+    """The inputs as told to the model, without long extras."""
+    if len(json.dumps(schema)) <= 3000:
+        return schema
+    kinds = {k: {a: (b[:200] if isinstance(b, str) else b) for a, b in v.items() if a in ('type', 'description', 'enum') and len(json.dumps(b)) < 1500} for k, v in list((schema.get('properties') or {}).items())[:30] if isinstance(v, dict)}
+    return dict(type='object', properties=kinds, required=[k for k in schema.get('required') or [] if k in kinds])
+
+
+def coerce(args, schema):
+    """The model writes every value as text. Turns them into the types the tool asks for."""
+    kinds, out = schema.get('properties') or {}, {}
+    for k, v in args.items():
+        if k not in kinds and kinds:
+            raise Trouble('This tool has no input called “%s”. It takes: %s.' % (k[:60], ', '.join(list(kinds)[:30])))
+        kind = (kinds.get(k) or {}).get('type') if isinstance(kinds.get(k), dict) else None
+        kind = kind if isinstance(kind, list) else [kind]
+        if 'string' not in kind and any(x in kind for x in ('integer', 'number', 'boolean', 'object', 'array', 'null')) or kind == [None]:
+            try:
+                v = json.loads(v.strip().lower() if 'boolean' in kind else v)
+            except ValueError:
+                if kind != [None]:
+                    raise Trouble('The input “%s” must be %s, written as JSON.' % (k[:60], ' or '.join(map(str, kind))))
+        out[k] = v
+    missing = [k for k in schema.get('required') or [] if k not in out]
+    if missing:
+        raise Trouble('Missing input: %s.' % ', '.join(map(str, missing[:20])))
+    return out
+
+
+# ---- skills and plugins
+
+def header(text):
+    """The few simple `name: value` lines between --- marks at the top, and the rest."""
+    m = re.match(r'﻿?---\s*\n(.*?)\n---\s*(?:\n|$)(.*)', text, re.S)
+    if not m:
+        return {}, text
+    top, last = {}, None
+    for line in m[1].split('\n'):
+        if k := re.match(r'([\w-]+):\s*(.*)', line):
+            last = k[1].lower()
+            top[last] = '' if k[2] in ('|', '>', '|-', '>-') else k[2].strip().strip('"\'')
+        elif last and line.startswith((' ', '\t')):
+            top[last] = (top[last] + ' ' + line.strip()).strip()
+    return top, m[2].strip()
+
+
+def plainfile(path, limit=200000):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        return None
+    try:
+        return path.read_text('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def skills_in(folder):
+    """[(name, about, file)] for every <folder>/<any>/SKILL.md."""
+    found = []
+    if not folder.is_dir() or folder.is_symlink():
+        return found
+    for d in sorted(folder.iterdir())[:200]:
+        text = None if d.is_symlink() else plainfile(d / 'SKILL.md')
+        if text:
+            top, _ = header(text)
+            name = re.sub(r'[^\w -]', '', top.get('name') or d.name).strip()[:60]
+            if name:
+                found.append((name, top.get('description', '')[:400], d / 'SKILL.md'))
+    return found
+
+
+def measure(folder):
+    """Fingerprint of every file and its path. Links and odd files are refused."""
+    total, size, digest = 0, 0, hashlib.sha256()
+    for d, dirs, files in os.walk(folder):
+        dirs.sort()
+        for n in sorted(f for f in files if f != '.DS_Store') + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+            p = P(d, n)
+            if p.is_symlink() or not p.is_file():
+                raise Trouble('The folder contains a link or special file (%s), so it was not added.' % p.relative_to(folder))
+            total, size = total + 1, size + p.stat().st_size
+            if total > 3000 or size > 60_000_000:
+                raise Trouble('That folder is too large for a plugin (over 3,000 files or 60 MB).')
+            digest.update(json.dumps([str(p.relative_to(folder)), bool(p.stat().st_mode & 0o111)]).encode() + hashlib.sha256(p.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def inspect(folder):
+    """What a plugin folder offers. Reads only; runs nothing."""
+    folder = P(folder)
+    manifest = next((t for f in ('.claude-plugin/plugin.json', 'denbox-plugin.json') if (t := plainfile(folder / f))), None)
+    if manifest is None:
+        raise Trouble('That folder is not a plugin. It has no .claude-plugin/plugin.json or denbox-plugin.json.')
+    try:
+        m = json.loads(manifest)
+        name = m['name']
+        assert isinstance(name, str)
+    except (ValueError, KeyError, TypeError, AssertionError):
+        raise Trouble('The plugin’s description file cannot be read.')
+    name = re.sub(r'[^\w-]', '-', name)[:50].strip('-')
+    if not name:
+        raise Trouble('The plugin has no usable name.')
+    skills = [[n, a] for n, a, _ in skills_in(folder / 'skills')]
+    prompts = []
+    if (folder / 'commands').is_dir() and not (folder / 'commands').is_symlink():
+        for f in sorted((folder / 'commands').glob('*.md'))[:100]:
+            if text := plainfile(f, 50000):
+                top, body = header(text)
+                prompts.append([f.stem[:60], top.get('description', '')[:300], body.replace('$ARGUMENTS', '').strip()])
+    links, text = [], plainfile(folder / '.mcp.json')
+    if text:
+        try:
+            servers = json.loads(text)
+            servers = servers.get('mcpServers', servers)
+            for n, s in list(servers.items())[:20]:
+                wanted = sorted(set(re.findall(r'\$\{(\w+)\}', json.dumps([s.get('env'), s.get('headers')]))) - {'CLAUDE_PLUGIN_ROOT'})
+                if s.get('command'):
+                    links.append(dict(name=n, kind='program', target=[str(s['command']), *map(str, s.get('args') or [])], env={str(k): str(v) for k, v in (s.get('env') or {}).items()}, secrets=wanted))
+                elif s.get('url'):
+                    links.append(dict(name=n, kind='web', target=str(s['url']), env={}, secrets=['TOKEN'] if s.get('headers') else []))
+        except (ValueError, AttributeError, TypeError):
+            raise Trouble('The plugin’s .mcp.json cannot be read.')
+    ignored = [label for f, label in (('hooks', 'hooks'), ('agents', 'agents'), ('.lsp.json', 'language servers')) if (folder / f).exists()]
+    return dict(name=name, version=str(m.get('version', ''))[:30], about=str(m.get('description', ''))[:500], skills=skills, prompts=prompts, links=links, ignored=ignored)
+
+
+def slug(text):
+    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')[:40]
+
+
+# ---- the owner's list
+
+class Extend:
+    """Owns the lists. Methods run on the main thread unless marked; `emit` may be called from any."""
+    def __init__(self, db, trash, vault=None):
+        self.db, self.trash, self.vault_ = db, trash, vault
+        db.executescript('''
+            create table if not exists links(id integer primary key,name text unique collate nocase,kind text,target text,env text default '{}',secrets text default '[]',net integer default 0,folder text default 'No',isOn integer default 0,tools text default '[]',tested real,plugin text default '');
+            create table if not exists tool_log(id integer primary key,at real,link text,tool text,args text,outcome text,ms integer,size integer);
+            create table if not exists plugins(name text primary key,version text,about text,print text,isOn integer default 0,added real);
+        ''')
+        db.commit()
+
+    @property
+    def vault(self):
+        self.vault_ = self.vault_ or Vault()
+        return self.vault_
+
+    # ---- connections
+    def links(self):
+        keys = ('id', 'name', 'kind', 'target', 'env', 'secrets', 'net', 'folder', 'on', 'tools', 'tested', 'plugin')
+        rows = [dict(zip(keys, r)) for r in self.db.execute('select id,name,kind,target,env,secrets,net,folder,isOn,tools,tested,plugin from links order by name')]
+        for r in rows:
+            r['target'], r['env'], r['secrets'], r['tools'] = (json.loads(r[k]) for k in ('target', 'env', 'secrets', 'tools'))
+            r['account'] = 'connection %d ' % r['id']
+        return rows
+
+    def link(self, i):
+        for r in self.links():
+            if r['id'] == int(i):
+                return r
+        raise Trouble('That connection is no longer listed.')
+
+    def save(self, x, plugin=''):
+        if x.get('id') and (was := self.link(x['id']))['plugin']:   # a plugin decides what runs; the owner decides what it may do
+            x, plugin = dict(x, **{k: was[k] for k in ('name', 'kind', 'target', 'secrets')}), was['plugin']
+        name = re.sub(r'\s+', ' ', str(x.get('name', ''))).strip()[:50]
+        if not slug(name):
+            raise Trouble('Give the connection a name with letters or digits.')
+        kind, net, folder = x.get('kind'), bool(x.get('net')), x.get('folder') if x.get('folder') in ('No', 'Read', 'Change') else 'No'
+        if kind == 'web':
+            target, net, folder = endpoint(x['target'])[0], True, 'No'
+            names = ['TOKEN']
+            x = dict(x, values={k: v for k, v in (x.get('values') or {}).items() if '\n' not in str(v).strip()})
+        elif kind == 'program':
+            target = x['target']
+            if isinstance(target, str):
+                try:
+                    target = shlex.split(target)
+                except ValueError:
+                    raise Trouble('The command has an unfinished quotation mark.')
+            if not target or len(json.dumps(target)) > 4000:
+                raise Trouble('Write the command that starts the program.')
+            if not plugin:
+                program(target[0])
+            names = [n for n in x.get('secrets') or [] if n]
+            if not all(re.fullmatch(r'[A-Za-z_]\w{0,60}', n) for n in names) or {'PATH', 'HOME', 'TMPDIR'} & set(names) or any(n.startswith(('DYLD_', 'LD_')) for n in names):
+                raise Trouble('A password name must look like API_KEY.')
+        else:
+            raise Trouble('Choose a program or a web address.')
+        i = x.get('id')
+        if self.db.execute('select 1 from links where name=? and id is not ?', (name, i)).fetchone() or any(slug(r['name']) == slug(name) and r['id'] != i for r in self.links()):
+            raise Trouble('There is already a connection called “%s”.' % name)
+        if i:
+            old = self.link(i)
+            same = old['target'] == target and old['kind'] == kind
+            if not same:   # a different server must not receive the old one's passwords or approvals
+                for n in old['secrets']:
+                    self.vault.drop(old['account'] + n)
+            else:
+                for n in set(old['secrets']) - set(names):
+                    self.vault.drop(old['account'] + n)
+            self.db.execute('update links set name=?,kind=?,target=?,secrets=?,net=?,folder=?,isOn=isOn*?,tools=?,tested=? where id=?', (name, kind, json.dumps(target), json.dumps(names), net, folder, same, json.dumps(old['tools'] if same else []), old['tested'] if same else None, i))
+        else:
+            # Never reuse a number: a leftover Keychain item must not reach a new connection.
+            i = max(int(time.time()), (self.db.execute('select max(id) from links').fetchone()[0] or 0) + 1)
+            self.db.execute('insert into links(id,name,kind,target,env,secrets,net,folder,plugin) values(?,?,?,?,?,?,?,?,?)', (i, name, kind, json.dumps(target), json.dumps(x.get('env') or {}), json.dumps(names), net, folder, plugin))
+        self.db.commit()
+        for n, v in (x.get('values') or {}).items():
+            if n in names and str(v).strip():
+                self.vault.put('connection %d %s' % (i, n), str(v).strip())
+        return i
+
+    def remove(self, i):
+        r = self.link(i)
+        for n in r['secrets']:
+            self.vault.drop(r['account'] + n)
+        self.db.execute('delete from links where id=?', (r['id'],))
+        self.db.commit()
+        shutil.rmtree(P('tooldata') / str(r['id']), ignore_errors=True)
+
+    def switch(self, i, on):
+        r = self.link(i)
+        if on and not r['tested']:
+            raise Trouble('Connect once first, so you can see its tools.')
+        if on and r['plugin']:
+            self.intact(r['plugin'])
+        self.db.execute('update links set isOn=? where id=?', (bool(on), r['id']))
+        self.db.commit()
+
+    def allow(self, i, name, on):
+        r = self.link(i)
+        for t in r['tools']:
+            if t['name'] == name:
+                t['on'] = bool(on)
+                t.pop('changed', None)
+        self.db.execute('update links set tools=? where id=?', (json.dumps(r['tools']), r['id']))
+        self.db.commit()
+
+    def ready(self, i):
+        """Everything needed to connect, gathered on the main thread."""
+        r = self.link(i)
+        r['values'] = {n: v for n in r['secrets'] if (v := self.vault.get(r['account'] + n))}
+        missing = [n for n in r['secrets'] if n not in r['values']]
+        if missing and r['kind'] == 'program':
+            raise Trouble('“%s” needs %s first. Add it under Edit.' % (r['name'], ', '.join(missing)))
+        if r['plugin']:
+            self.intact(r['plugin'])
+            r['root'] = str((P('plugins') / r['plugin']).resolve())
+        return r
+
+    def learned(self, i, tools):
+        """Stores what a test found. New or changed tools wait for the owner."""
+        r = self.link(i)
+        old = {t['name']: t for t in r['tools']}
+        for t in tools:
+            was = old.get(t['name'])
+            t['on'] = bool(was and was['hash'] == t['hash'] and was.get('on'))
+            if was and was['hash'] != t['hash'] and was.get('on') or was and was.get('changed') and not t['on']:
+                t['changed'] = True
+        self.db.execute('update links set tools=?,tested=? where id=?', (json.dumps(tools), time.time(), r['id']))
+        self.db.commit()
+
+    def offer(self):
+        """Tools for the agent: {name the model uses: details}. Contacts nothing."""
+        out, size = {}, 0
+        for r in self.links():
+            if not r['on']:
+                continue
+            if r['plugin'] and not self.db.execute('select isOn from plugins where name=?', (r['plugin'],)).fetchone()[0]:
+                continue
+            for t in r['tools']:
+                if t.get('on'):
+                    # Descriptions share the model's memory with the task, so there is a limit.
+                    size += min(len(t['about']), 700) + len(json.dumps(brief(t['schema'])))
+                    if len(out) >= 40 or size > 24000:
+                        out.setdefault('', []).append(t['name'])
+                        continue
+                    n = ('%s__%s' % (slug(r['name']).replace('-', '_')[:24], re.sub(r'\W', '_', t['name'])))[:80]
+                    while n in out:
+                        n += '_2'
+                    out[n] = dict(link=r['id'], label=r['name'], tool=t['name'], hash=t['hash'], schema=t['schema'], about=t['about'],
+                                  where='https://' + endpoint(r['target'])[1] if r['kind'] == 'web' and not r['target'].startswith('http://') else 'a server on this Mac' if r['kind'] == 'web' else 'a program on this Mac' + (' that may use the internet' if r['net'] else ', without internet'))
+        return out
+
+    def log(self, link, tool, args, outcome, ms, size):
+        self.db.execute('insert into tool_log(at,link,tool,args,outcome,ms,size) values(?,?,?,?,?,?,?)', (time.time(), link, tool, args[:1000], outcome, ms, size))
+        self.db.execute('delete from tool_log where id<=(select max(id) from tool_log)-1000')
+        self.db.commit()
+
+    # ---- skills
+    def places(self, project=None):
+        yield '', P('skills')
+        for n, in self.db.execute('select name from plugins where isOn=1 order by name'):
+            yield n, P('plugins') / n / 'skills'
+        if project:
+            for d in ('.denbox/skills', '.claude/skills'):
+                yield 'project', P(project) / d
+
+    def skills(self, project=None):
+        """[{name, about, from, file}] with the owner's own first. The same name counts once."""
+        out, seen = [], set()
+        for source, folder in self.places(project):
+            if source and source != 'project':
+                try:
+                    self.intact(source)
+                except Trouble:
+                    continue
+            for n, a, f in skills_in(folder):
+                if n.lower() not in seen:
+                    seen.add(n.lower())
+                    out.append(dict(name=n, about=a, source=source, file=str(f)))
+        return out[:60]
+
+    def skill(self, name, project=None):
+        for s in self.skills(project):
+            if s['name'].lower() == str(name).strip().lower():
+                return dict(s, text=header(P(s['file']).read_text('utf-8'))[1][:12000])
+        raise Trouble('There is no skill called “%s”.' % str(name)[:60])
+
+    def write(self, x):
+        name, about, text = re.sub(r'[^\w -]', '', str(x.get('name', ''))).strip()[:60], re.sub(r'\s+', ' ', str(x.get('about', ''))).strip()[:400], str(x.get('text', '')).strip()[:12000]
+        if not slug(name) or not text:
+            raise Trouble('A skill needs a name and instructions.')
+        old, folder = x.get('old'), P('skills') / slug(name)
+        mine = {s['name'].lower(): P(s['file']).parent for s in self.skills() if not s['source']}
+        if old and old.lower() in mine and mine[old.lower()] != folder and not folder.exists():
+            mine[old.lower()].rename(folder)
+        elif folder.exists() and (not old or mine.get(old.lower()) != folder):
+            raise Trouble('You already have a skill with that name.')
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / '.new').write_text('---\nname: %s\ndescription: %s\n---\n%s\n' % (name, about.replace('---', '–'), text), 'utf-8')
+        os.replace(folder / '.new', folder / 'SKILL.md')
+
+    def erase(self, name):
+        s = self.skill(name)
+        if s['source']:
+            raise Trouble('That skill belongs to a plugin. Switch the plugin off instead.')
+        self.trash(P(s['file']).parent)
+
+    # ---- plugins
+    def intact(self, name):
+        row = self.db.execute('select print from plugins where name=?', (name,)).fetchone()
+        try:
+            same = row and measure(P('plugins') / name) == row[0]
+        except (Trouble, OSError):
+            same = False
+        if not same:
+            raise Trouble('The files of the plugin “%s” changed after you added it, so it is blocked. Remove it and add it again.' % name)
+
+    def plugins(self):
+        out = []
+        for n, v, a, on, added in self.db.execute('select name,version,about,isOn,added from plugins order by name').fetchall():
+            try:
+                self.intact(n)
+                out.append(dict(inspect(P('plugins') / n), on=bool(on), added=added))
+            except Trouble as e:
+                out.append(dict(name=n, version=v, about=a, on=False, broken=str(e), skills=[], prompts=[], links=[], ignored=[]))
+        return out
+
+    def add(self, folder, expect):
+        """Copies a plugin the owner has just looked at. It stays off."""
+        x = inspect(folder)
+        if self.db.execute('select 1 from plugins where name=?', (x['name'],)).fetchone():
+            raise Trouble('“%s” is already added. Remove it first to replace it.' % x['name'])
+        if measure(folder) != expect:
+            raise Trouble('The folder changed while you were looking at it. Open it again.')
+        for l in x['links']:
+            if not slug(l['name']) or any(slug(r['name']) == slug(l['name']) for r in self.links()):
+                raise Trouble('It brings a connection called “%s”, and you already have one with that name.' % l['name'])
+        target = P('plugins') / x['name']
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(exist_ok=True)
+        shutil.copytree(folder, target, ignore=shutil.ignore_patterns('.DS_Store'))
+        done = []
+        try:
+            if measure(target) != expect:
+                raise Trouble('The copy does not match the folder. Nothing was added.')
+            self.db.execute('insert into plugins(name,version,about,print,added) values(?,?,?,?,?)', (x['name'], x['version'], x['about'], expect, time.time()))
+            for l in x['links']:
+                done.append(self.save(l, plugin=x['name']))
+        except Exception:
+            self.db.rollback()
+            for i in done:
+                self.db.execute('delete from links where id=?', (i,))
+            self.db.execute('delete from plugins where name=?', (x['name'],))
+            self.db.commit()
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        self.db.commit()
+        return x['name']
+
+    def plug(self, name, on):
+        if on:
+            self.intact(name)
+        self.db.execute('update plugins set isOn=? where name=?', (bool(on), name))
+        if not on:
+            self.db.execute('update links set isOn=0 where plugin=?', (name,))
+        self.db.commit()
+
+    def unplug(self, name):
+        if not self.db.execute('select 1 from plugins where name=?', (name,)).fetchone():
+            raise Trouble('That plugin is no longer listed.')
+        for r in self.links():
+            if r['plugin'] == name:
+                self.remove(r['id'])
+        self.db.execute('delete from plugins where name=?', (name,))
+        self.db.commit()
+        if (P('plugins') / name).exists():
+            self.trash(P('plugins') / name)
+
+    def view(self):
+        links = self.links()
+        for r in links:
+            r['saved'] = [n for n in r['secrets'] if self.vault.find(r['account'] + n)[0]] if r['secrets'] else []
+            r['command'] = shlex.join(r['target']) if r['kind'] == 'program' else r['target']
+            r['tools'] = [dict(name=t['name'], about=t['about'], on=bool(t.get('on')), changed=bool(t.get('changed')), inputs=list((t['schema'].get('properties') or {}))[:30]) for t in r['tools']]
+            del r['target'], r['account'], r['env']
+        logs = [list(r) for r in self.db.execute('select at,link,tool,args,outcome,ms,size from tool_log order by id desc limit 100')]
+        return dict(links=links, plugins=self.plugins(), skills=[{k: s[k] for k in ('name', 'about', 'source')} for s in self.skills()], log=logs)
+
+
+def connect(r, stop, project=None):
+    """Any thread. Opens a connection from what `ready` gathered."""
+    if r['kind'] == 'web':
+        return Client(Site(r['target'], r['values'].get('TOKEN')), stop)
+    data = P('tooldata') / str(r['id'])
+    data.mkdir(parents=True, exist_ok=True)
+    data = data.resolve()
+    (data / 'tmp').mkdir(exist_ok=True)
+    root = r.get('root')
+    fill = lambda t: re.sub(r'\$\{(\w+)\}', lambda m: root if root and m[1] == 'CLAUDE_PLUGIN_ROOT' else r['values'].get(m[1], ''), t)
+    env = dict(PATH=PATH, LANG='en_US.UTF-8', **{k: fill(v) for k, v in r['env'].items() if not k.startswith(('DYLD_', 'LD_'))}, **r['values'])
+    env.update(HOME=str(data), TMPDIR=str(data / 'tmp'))
+    reads, writes = [root] if root else [], []
+    if project and r['folder'] != 'No':
+        (writes if r['folder'] == 'Change' else reads).append(project)
+        env['DENBOX_PROJECT'] = str(project)
+    exe = P(program(fill(r['target'][0]) if root else r['target'][0]))
+    reads += [exe, exe.resolve()]
+    if (exe.parent.parent / 'pyvenv.cfg').is_file():
+        reads.append(exe.parent.parent.resolve())
+    for part in r['target'][1:]:   # a script the owner named is part of the command, so it may be read
+        if part.startswith('/') and P(part).is_file():
+            reads.append(P(part).resolve())
+    argv = [fill(a) if root else a for a in r['target']]
+    way = Program(argv, env, fence(data, data, reads, writes, bool(r['net'])), str(project if project and r['folder'] != 'No' else data))
+    try:
+        return Client(way, stop)
+    except BaseException:
+        way.close()
+        raise
+
+
+def hide(text, r):
+    """Removes the connection's own passwords from anything shown, logged or given to the model."""
+    for v in r['values'].values():
+        if len(v) >= 4:
+            text = text.replace(v, '[hidden]').replace(json.dumps(v)[1:-1], '[hidden]')
+    return text

@@ -1,0 +1,45 @@
+<script>
+const log=[],wait=ms=>new Promise(r=>setTimeout(r,ms))
+const until=async(f,what,ms=60000)=>{let t=Date.now();while(!f()){if(Date.now()-t>ms)throw Error('timeout: '+what);await wait(80)}await wait(150)}
+const check=(name,ok,detail='')=>log.push([name,!!ok,String(detail).slice(0,300)])
+const snap=async f=>{await wait(400);post('snapshot',{file:f});await wait(900)}
+const ctl=t=>[...(modal.open?modal:document).querySelectorAll('button')].find(b=>b.textContent.trim()===t)
+const heard=t=>notice.textContent.includes(t)
+const report=()=>$('doctor')
+async function choose(p){notice.textContent='';post('harness',{pick:p});await until(()=>heard('picked '+p),'pick '+p)}
+async function checkFolder(p){await choose(p);let old=report();ctl('Check a model folder…').click();await until(()=>report()&&report()!==old,'report for '+p)}
+async function run(){
+ await until(()=>all.length!==undefined,'load')
+ settings('Model');await until(()=>modal.open&&ctl('Check a model folder…'),'Models page')
+ check('Models page has a Check button next to Use a folder',ctl('Use a model folder already on this Mac')&&ctl('Check a model folder…'))
+ await checkFolder('fixture-broken')
+ let r=report(),t=r.textContent
+ check('a broken folder: verdict in words, not colour only',t.includes('Cannot be used yet')&&r.classList.contains('blocked'),t.slice(0,200))
+ check('every problem is listed, not just the first',['COMPANION_MISSING','VISION_INCOMPLETE'].every(c=>t.includes(c))&&r.querySelectorAll('li.doctor-blocker').length>=3,r.querySelectorAll('li.doctor-blocker').length)
+ check('each problem says what to do',[...r.querySelectorAll('li.doctor-blocker')].every(li=>li.textContent.includes('What to do:')))
+ check('the missing shard and missing tokenizer are named',t.includes('1 of 2 weight shards missing: model-00002-of-00002.safetensors')&&/tokenizer/i.test(t))
+ check('pictures are shown as not usable',/Pictures: not usable/.test(t),t)
+ check('it says nothing was run or sent',t.includes('No code from the folder was run and nothing was sent anywhere'))
+ check('keyboard focus moves to the report heading',document.activeElement?.id==='doctorhead',document.activeElement?.id)
+ check('VoiceOver hears the result',$('announce').textContent.startsWith('Compatibility report: Cannot be used yet'),$('announce').textContent)
+ await snap('doctor-report')
+ await choose('saved-report.md');ctl('Save report…').click();await until(()=>heard('Report saved'),'saved')
+ check('Save report says what the file holds',heard('no chats, paths or tokens'),notice.textContent)
+ ctl('Close report').click();await wait(200)
+ check('Close report removes it',!report())
+ await checkFolder('fixture-good')
+ t=report().textContent
+ check('a complete folder passes the file checks',t.includes('Passed the file checks'),t.slice(0,200))
+ check('text is only "described by the model, not yet tested" until a real answer',t.includes('Text: described by the model, not yet tested'),t)
+ check('facts shown: format, architecture, size',t.includes('safetensors')&&t.includes('qwen3')&&t.includes('of weights'))
+ await checkFolder('no-such-folder')
+ check('a folder that cannot be opened is reported, not a crash',report().textContent.includes('FOLDER_UNREADABLE'))
+ // Failure path through the real import button: refused with the full report, nothing added
+ let before=(await hubAsk('list')).installed.length
+ await choose('fixture-broken');let old=report();ctl('Use a model folder already on this Mac').click();await until(()=>report()&&report()!==old,'import report')
+ check('importing a broken folder shows the whole report instead of one line',report().textContent.includes('Cannot be used yet')&&report().querySelectorAll('li.doctor-blocker').length>=3)
+ check('nothing was added to the models list',(await hubAsk('list')).installed.length===before)
+ await snap('doctor-import')
+}
+run().catch(e=>check('script',false,e.message)).finally(()=>post('test',{result:JSON.stringify(log)}))
+</script>

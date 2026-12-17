@@ -1,0 +1,42 @@
+# DENBOX AI
+
+A private AI workspace for Apple Silicon Macs. Chats, documents, code, pictures and legal case files stay on your Mac; the language model runs locally with MLX. Cloud models are optional, off by default, and used only after you choose one and agree to what is sent.
+
+## Status
+
+Development builds only. The app is **not signed with a Developer ID and not notarized by Apple**, so macOS will warn before opening it. There is no public release yet; see [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md) for what is still missing.
+
+## What it does
+
+- Chat with a local model, with branching, search, projects, assistants, prompts and a knowledge library with citations.
+- Attach files (PDF, Office, pictures, sound, video) that are read on your Mac.
+- A code workspace with a terminal and an approval-gated coding agent; optional computer use with explicit approval for each step.
+- Model hub: browse MLX models on Hugging Face, see whether they fit this Mac, download with checksum verification, or check and use a model folder you already have (the compatibility doctor reads it without running anything from it).
+- Backup and restore, removal of your data to the Trash, diagnostics with secrets removed from reports.
+- Accessible: VoiceOver names and announcements, a full keyboard path, Reduce Motion.
+
+## Requirements
+
+- A Mac with Apple Silicon and macOS 14 or later. Memory needed depends on the model you choose; the app tells you before downloading.
+
+## Build from source
+
+```
+package/runtime.command          # builds the bundled Python runtime (once)
+./check.command                  # unit and integration checks
+package/build.command 0.16.0     # makes dist/DENBOX AI.app and a disk image
+```
+
+`./stage.command <suite>` runs window tests against a disposable data folder. `.engineering/tests/regression.py` runs the full regression set. Tests use made-up data only.
+
+## Privacy
+
+Nothing is sent anywhere unless you ask for it: a web search, a page you approve, a model download, or a cloud model you chose. See [docs/PERMISSIONS.md](docs/PERMISSIONS.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+## Third-party components
+
+Bundled web libraries are listed with their licenses in `vendor/` and [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md). Models are downloaded by you from their publishers and are subject to their own licenses.
+
+## License
+
+No license has been chosen yet, so all rights are reserved by the author. Third-party components keep their own licenses.

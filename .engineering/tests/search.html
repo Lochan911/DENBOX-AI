@@ -1,0 +1,35 @@
+<script>
+(async()=>{
+ const until=async(test,label)=>{
+  for(let i=0;i<75;i++){if(test())return;await new Promise(r=>setTimeout(r,40))}
+  throw Error(label+' '+[chat.scrollTop,chat.clientHeight,chat.scrollHeight,document.activeElement.outerHTML.slice(0,95),modal.open,thread.firstElementChild?.id,thread.lastElementChild?.id].join(','))
+ }
+ const query=value=>{find.value=value;find.dispatchEvent(new Event('input'))}
+ const hit=()=>rooms.querySelector('.hit')
+ try{
+  await until(()=>all.length>=4,'startup')
+  query('other');query(' E\u0301COLE ')
+  await until(()=>hit(),'canonical search')
+  if(rooms.querySelectorAll('.hit').length!==1||!hit().getAttribute('aria-label').startsWith('School records'))throw Error('wrong chat or inaccessible result')
+  const stale=searchRequest
+  show('archive')
+  receive({request:stale,term:searchTerm(),hits:[[1]],matches:[[1,1,'stale']]})
+  if(hits!==null)throw Error('stale reply')
+  await until(()=>hit()?.innerText.includes('Old school'),'archive')
+  show('archive')
+  query('STRASSE')
+  await until(()=>hit()?.innerText.includes('School records'),'case fold')
+  hit().click()
+  await until(()=>thread.querySelector('.flash')?.innerText.includes('École'),'jump to earlier page')
+  document.querySelector('[aria-label="Jump to top"]').click()
+  await until(()=>chat.scrollTop===0&&document.activeElement===thread.firstElementChild,'top')
+  document.querySelector('[aria-label="Jump to bottom"]').click()
+  await until(()=>chat.scrollHeight-chat.clientHeight-chat.scrollTop<2&&document.activeElement===thread.lastElementChild,'bottom')
+  query('missing 🔍')
+  await until(()=>rooms.querySelector('[role=status]')?.innerText.includes('No matching'),'empty response')
+  query('')
+  if(hit()||!rooms.querySelector('.room'))throw Error('clear')
+  post('test',{result:'PASS chat search'})
+ }catch(e){post('test',{result:'FAIL '+e.message})}
+})()
+</script>
