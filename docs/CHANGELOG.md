@@ -1,5 +1,8 @@
 # Changelog
 ## 0.16.1 (development) — unreleased
+
+- Releases are published by `.github/workflows/release.yml` from a version tag: build, secret and privacy scan,
+  checksums, upload with retries, anonymous download check and automatic withdrawal (docs/RELEASING.md).
 - **Fixed:** stopping voice chat at the moment the speech helper ended could leave voice chat busy until restart (macOS answered "operation not permitted" to the stop signal, which was not handled). Found by CI on the v0.16.0 tag.
 ## 0.16.0 (developer preview: ad hoc signed, not notarized, pre-release) — 2026-12-16
 - Safer diagnostic reports: Hugging Face and other access tokens, passwords written in settings or addresses, e-mail addresses and personal folder names are removed from the event log and from saved diagnostic reports, including from entries written by earlier versions.
