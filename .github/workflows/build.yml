@@ -1,0 +1,56 @@
+# Builds the Mac app and its disk image from this source on a clean Apple silicon runner, then inspects the
+# image the way a customer receives it, including starting the app in a throwaway data folder.
+# The image is ad hoc signed and NOT notarized: it is kept as a CI artifact for testing, never published as a release.
+# Read-only token, actions pinned to full commit IDs, no secrets used.
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['package/**', '*.py', '*.js', 'studio.html', 'vendor/**', '.github/workflows/build.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the bundled runtime (checksum-checked Python, pinned wheels)
+        run: zsh package/runtime.command
+      - name: Build the app and disk image
+        run: |
+          V=$(sed -n 's/^## \([0-9][0-9.]*\) .*/\1/p' docs/CHANGELOG.md | head -1)
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          zsh package/build.command "$V"
+      - name: Inspect the image and start the app from it
+        run: |
+          export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
+          set +e
+          build/runtime/bin/python3 -I .engineering/tests/package/inspect_image.py "dist/DENBOX-AI-$VERSION-macOS-arm64.dmg" --launch 2>&1 | tee "$RUNNER_TEMP/inspect.log"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            msg=$(grep -E '^(FAIL|image inspection)' "$RUNNER_TEMP/inspect.log" | tail -n 20 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=image inspection failed::$msg"
+          fi
+          sum=$(grep -E '^image inspection' "$RUNNER_TEMP/inspect.log")
+          echo "::notice title=$sum::SHA-256 $(cut -d' ' -f1 dist/DENBOX-AI-$VERSION-macOS-arm64.dmg.sha256)"
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DENBOX-AI-${{ env.VERSION }}-unsigned-test-build
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/*.cdx.json
+          retention-days: 14
+          if-no-files-found: error
