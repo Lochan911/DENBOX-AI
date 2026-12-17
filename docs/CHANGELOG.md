@@ -1,4 +1,6 @@
 # Changelog
+## 0.16.1 (development) — unreleased
+- **Fixed:** stopping voice chat at the moment the speech helper ended could leave voice chat busy until restart (macOS answered "operation not permitted" to the stop signal, which was not handled). Found by CI on the v0.16.0 tag.
 ## 0.16.0 (developer preview: ad hoc signed, not notarized, pre-release) — 2026-12-16
 - Safer diagnostic reports: Hugging Face and other access tokens, passwords written in settings or addresses, e-mail addresses and personal folder names are removed from the event log and from saved diagnostic reports, including from entries written by earlier versions.
 - Check a model folder: Preferences → Models → "Check a model folder…" reads any model folder (MLX, safetensors, GGUF) without running anything and lists every problem at once (missing shards, tokenizer or picture processor, unknown architecture, damaged files, code it asks for, too little memory), each with what to do. Using a folder that cannot work now shows that report instead of one line. Python files that nothing asks for no longer block an import; they are still never run.
