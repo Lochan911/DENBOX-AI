@@ -39,4 +39,4 @@ Bundled web libraries are listed with their licenses in `vendor/` and [docs/DEPE
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by the author. Third-party components keep their own licenses.
+DENBOX AI is released under the [MIT License](LICENSE). Third-party components in `vendor/` and the bundled runtime keep their own licenses, and models keep their publishers' licenses.
